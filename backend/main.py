@@ -1,0 +1,329 @@
+"""Local, single-process review service. All uploaded data expires in memory."""
+
+import asyncio
+from contextlib import asynccontextmanager
+import csv
+from datetime import datetime, timezone
+from io import StringIO
+import os
+from pathlib import Path
+import time
+from uuid import uuid4
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import reports, scoring
+from .workbooks import MAX_UPLOAD_BYTES, WorkbookError, load_rules, read_workbook, select_requirements
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORTS_DIR = ROOT / "outputs" / "reviews"
+load_dotenv(ROOT / ".env")
+TTL_SECONDS = 2 * 60 * 60
+MAX_WORKBOOKS = 10
+MAX_REVIEWS = 10
+MAX_ACTIVE_REVIEWS = 3
+
+
+def configured():
+    return os.getenv("TYPESAFE_API_KEY", "").strip() not in {"", "*", "your-api-key", "your_api_key_here"}
+
+
+def model_name():
+    return os.getenv("TYPESAFE_DEFAULT_MODEL", "jev-latest").strip() or "jev-latest"
+
+
+def get_rules():
+    try:
+        return load_rules(ROOT / "misc" / "rules.xlsx")
+    except WorkbookError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+def sample_path():
+    paths = sorted((ROOT / "inputs").glob("*.xlsx"))
+    return paths[0] if paths else None
+
+
+class Store:
+    def __init__(self):
+        self.workbooks = {}
+        self.reviews = {}
+        self.tasks = {}
+
+    def prune(self):
+        cutoff = time.monotonic() - TTL_SECONDS
+        self.workbooks = {key: value for key, value in self.workbooks.items() if value[0] >= cutoff}
+        self.reviews = {key: value for key, value in self.reviews.items() if value[0] >= cutoff or value[1]["status"] in {"queued", "running"}}
+
+    def add_workbook(self, workbook):
+        self.prune()
+        while len(self.workbooks) >= MAX_WORKBOOKS:
+            del self.workbooks[next(iter(self.workbooks))]
+        key = uuid4().hex
+        self.workbooks[key] = (time.monotonic(), workbook)
+        return workbook.describe(key)
+
+    def workbook(self, key):
+        self.prune()
+        entry = self.workbooks.get(key)
+        if entry is None:
+            raise HTTPException(404, "This workbook has expired. Upload it again.")
+        self.workbooks[key] = (time.monotonic(), entry[1])
+        return entry[1]
+
+    def review(self, key):
+        self.prune()
+        entry = self.reviews.get(key)
+        if entry is None:
+            raise HTTPException(404, "This review has expired or does not exist.")
+        self.reviews[key] = (time.monotonic(), entry[1])
+        return entry[1]
+
+
+store = Store()
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.provider_slots = asyncio.Semaphore(3)
+    yield
+    tasks = list(store.tasks.values())
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+app = FastAPI(title="Reqcheck", version="1.0.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+                   allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+
+
+@app.middleware("http")
+async def limit_upload_request(request: Request, call_next):
+    if request.method == "POST" and request.url.path == "/api/workbooks":
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                too_large = int(length) > MAX_UPLOAD_BYTES + 65536
+            except ValueError:
+                return JSONResponse({"detail": "Invalid upload size."}, status_code=400)
+            if too_large:
+                return JSONResponse({"detail": "The workbook must be no larger than 10 MB."}, status_code=413)
+    return await call_next(request)
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/config")
+def config():
+    return {"provider": "TypeSafe Jev", "model": model_name(), "configured": configured(),
+            "rules": get_rules(), "sample_available": sample_path() is not None}
+
+
+@app.post("/api/workbooks")
+async def upload_workbook(file: UploadFile = File(...)):
+    try:
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
+        workbook = await asyncio.to_thread(read_workbook, data, file.filename or "workbook.xlsx")
+        return store.add_workbook(workbook)
+    except WorkbookError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        await file.close()
+
+
+@app.post("/api/workbooks/sample")
+async def import_sample():
+    path = sample_path()
+    if path is None:
+        raise HTTPException(404, "No sample workbook is available in inputs/.")
+    try:
+        if path.stat().st_size > MAX_UPLOAD_BYTES:
+            raise WorkbookError("The sample workbook exceeds the 10 MB import limit.")
+        workbook = await asyncio.to_thread(read_workbook, path.read_bytes(), path.name)
+        return store.add_workbook(workbook)
+    except WorkbookError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+class ReviewRequest(BaseModel):
+    workbook_id: str = Field(min_length=1, max_length=64)
+    sheet_name: str = Field(min_length=1, max_length=100)
+    text_column: str = Field(min_length=1, max_length=4)
+    id_column: str | None = Field(default=None, max_length=4)
+    type_column: str | None = Field(default=None, max_length=4)
+
+
+async def run_review(job, requirements, rules, model):
+    job["status"] = "running"
+    queue = asyncio.Queue()
+    for index, requirement in enumerate(requirements):
+        queue.put_nowait((index, requirement))
+    result_slots = {}
+    fatal_error = None
+    final_status = "failed"
+
+    async def worker(client):
+        nonlocal fatal_error
+        while not queue.empty():
+            index, requirement = queue.get_nowait()
+            try:
+                if fatal_error:
+                    result = {**requirement, "score": None, "status": "failed", "error": fatal_error, "rules": []}
+                else:
+                    async with app.state.provider_slots:
+                        result = await scoring.score_requirement(client, requirement, rules)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = scoring.safe_provider_error(exc)
+                if "Authentication" in type(exc).__name__ or "Permission" in type(exc).__name__:
+                    fatal_error = error
+                result = {**requirement, "score": None, "status": "failed", "error": error, "rules": []}
+            result_slots[index] = result
+            job["results"] = [result_slots[i] for i in sorted(result_slots)]
+            job["completed"] = len(result_slots)
+            queue.task_done()
+
+    try:
+        async with scoring.make_client(model) as client:
+            await asyncio.gather(*(worker(client) for _ in range(min(3, len(requirements)))))
+        failures = sum(r["status"] == "failed" for r in job["results"])
+        final_status = "failed" if failures == len(requirements) else "completed"
+        job["error"] = (job["results"][0]["error"] if failures == len(requirements) else
+                        f"{failures} requirement(s) could not be scored. Their errors are shown below." if failures else None)
+    except asyncio.CancelledError:
+        final_status = "cancelled"
+        job["error"] = "Review stopped. Completed results are still available."
+    except Exception as exc:
+        final_status = "failed"
+        job["error"] = scoring.safe_provider_error(exc)
+    finally:
+        if job["results"]:
+            job["report_saving"] = True
+            try:
+                save_task = asyncio.create_task(asyncio.to_thread(reports.save_report, job, REPORTS_DIR, final_status))
+                try:
+                    await asyncio.shield(save_task)
+                except asyncio.CancelledError:
+                    # A save already in progress finishes atomically during shutdown.
+                    await save_task
+                job["report_ready"] = True
+            except Exception:
+                job["export_error"] = "The Excel report could not be saved. Your review scores are still available."
+            finally:
+                job["report_saving"] = False
+        job["status"] = final_status
+        store.tasks.pop(job["id"], None)
+
+
+@app.post("/api/reviews", status_code=202)
+async def create_review(request: ReviewRequest):
+    if not configured():
+        raise HTTPException(503, "Add your TYPESAFE_API_KEY to the project .env file and restart the backend to enable scoring.")
+    workbook = store.workbook(request.workbook_id)
+    try:
+        requirements = select_requirements(workbook, request.sheet_name, request.text_column, request.id_column, request.type_column)
+    except WorkbookError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    rules = get_rules()
+    store.prune()
+    active = sum(value[1]["status"] in {"queued", "running"} for value in store.reviews.values())
+    if active >= MAX_ACTIVE_REVIEWS:
+        raise HTTPException(429, "Three reviews are already running. Wait for one to finish.")
+    while len(store.reviews) >= MAX_REVIEWS:
+        removable = next((key for key, value in store.reviews.items() if value[1]["status"] not in {"queued", "running"}), None)
+        if removable is None:
+            raise HTTPException(429, "Review capacity reached. Try again shortly.")
+        del store.reviews[removable]
+    key = uuid4().hex
+    job = {"id": key, "status": "queued", "filename": workbook.filename, "total": len(requirements), "completed": 0,
+           "error": None, "results": [], "created_at": datetime.now(timezone.utc).isoformat(),
+           "model": model_name(), "rules": rules, "report_ready": False, "report_saving": False,
+           "export_error": None, "report_filename": reports.report_filename(key)}
+    store.reviews[key] = (time.monotonic(), job)
+    task = asyncio.create_task(run_review(job, requirements, rules, job["model"]))
+    store.tasks[key] = task
+    return {"id": key}
+
+
+@app.get("/api/reviews/{review_id}")
+async def get_review(review_id: str):
+    return store.review(review_id)
+
+
+@app.post("/api/reviews/{review_id}/cancel")
+async def cancel_review(review_id: str):
+    job = store.review(review_id)
+    if job["status"] in {"queued", "running"}:
+        task = store.tasks.get(review_id)
+        if task:
+            if not job.get("report_saving"):
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            store.tasks.pop(review_id, None)
+        if job["status"] in {"queued", "running"}:
+            job["status"] = "cancelled"
+            job["error"] = "Review stopped. Completed results are still available."
+    return job
+
+
+def safe_csv(value):
+    value = str(value if value is not None else "")
+    # Prevent Excel from interpreting uploaded text or model output as a formula.
+    if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
+@app.get("/api/reviews/{review_id}/export.xlsx")
+async def download_excel_report(review_id: str):
+    try:
+        path = reports.report_path(REPORTS_DIR, review_id)
+    except ValueError as exc:
+        raise HTTPException(404, "Excel report not found.") from exc
+    if not path.is_file():
+        raise HTTPException(404, "The Excel report is not available yet.")
+    return FileResponse(path, media_type=reports.XLSX_MEDIA_TYPE, filename=reports.report_filename(review_id))
+
+
+@app.get("/api/reviews/{review_id}/export")
+async def export_review(review_id: str):
+    job = store.review(review_id)
+    output = StringIO(newline="")
+    writer = csv.writer(output)
+    rule_ids = [rule["id"] for rule in job["rules"]]
+    writer.writerow([safe_csv(value) for value in ["Requirement ID", "Sheet", "Row", "Requirement", "Quality score (1-10)", "Status", "Error", *rule_ids]])
+    for result in job["results"]:
+        scores = {rule["rule_id"]: rule["score"] for rule in result["rules"]}
+        writer.writerow([safe_csv(value) for value in [result["id"], result["sheet"], result["row"], result["text"],
+                          result["score"], result["status"], result["error"], *[scores.get(rule_id, "") for rule_id in rule_ids]]])
+    return Response(content="\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="requirement-review.csv"'})
+
+
+FRONTEND = ROOT / "frontend" / "dist"
+if (FRONTEND / "index.html").exists():
+    assets = FRONTEND / "assets"
+    if assets.exists():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def frontend():
+        return FileResponse(FRONTEND / "index.html")
+
+    @app.get("/favicon.svg", include_in_schema=False)
+    def favicon():
+        path = FRONTEND / "favicon.svg"
+        if not path.exists():
+            raise HTTPException(404, "Icon not found.")
+        return FileResponse(path, media_type="image/svg+xml")

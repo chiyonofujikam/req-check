@@ -1,0 +1,28 @@
+[project]
+name = "reqcheck-backend"
+version = "1.0.0"
+description = "FastAPI service for reviewing requirement quality with TypeSafe Jev."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.32,<1",
+    "python-multipart>=0.0.18,<1",
+    "openpyxl>=3.1.5,<4",
+    "defusedxml>=0.7,<1",
+    "python-dotenv>=1.0,<2",
+    "pydantic>=2,<3",
+    "typesafe-sdk==0.7.6",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28,<1",
+    "pytest>=8,<10",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".."]

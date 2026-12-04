@@ -1,3 +1,7 @@
+inputs/
+node_modules/
+frontend/package-lock.json
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -151,6 +155,12 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env-example
+.runtime/
+outputs/
+node_modules/
+.npm-cache/
 .envrc
 .venv
 env/
