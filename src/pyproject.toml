@@ -1,7 +1,7 @@
 [project]
 name = "reqcheck-backend"
 version = "1.0.0"
-description = "FastAPI service for reviewing requirement quality with TypeSafe Jev."
+description = "FastAPI service for reviewing requirement quality with pluggable decision providers."
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115,<1",
@@ -11,12 +11,12 @@ dependencies = [
     "defusedxml>=0.7,<1",
     "python-dotenv>=1.0,<2",
     "pydantic>=2,<3",
+    "httpx>=0.28,<1",
     "typesafe-sdk==0.7.6",
 ]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28,<1",
     "pytest>=8,<10",
 ]
 

@@ -46,6 +46,8 @@ function Dialog({ title, onClose, children, wide = false }) {
 
 export default function App() {
   const [config, setConfig] = useState(null)
+  const [configLoading, setConfigLoading] = useState(true)
+  const [selectedProvider, setSelectedProvider] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [workbook, setWorkbook] = useState(null)
@@ -64,14 +66,36 @@ export default function App() {
   const [detailsFilter, setDetailsFilter] = useState(false)
   const [advanced, setAdvanced] = useState(false)
   const inputRef = useRef(null)
+  const configRequestRef = useRef(0)
   const busy = isRunning(review)
   const sheet = workbook?.sheets.find((item) => item.name === sheetName)
 
-  async function loadConfig() {
-    try { setConfig(await api('/config')); setError('') }
-    catch (err) { setError(`Cannot connect to the app. ${err.message}`) }
+  async function loadConfig(providerId) {
+    const request = ++configRequestRef.current
+    setConfigLoading(true)
+    try {
+      const suffix = typeof providerId === 'string' && providerId ? `?provider=${encodeURIComponent(providerId)}` : ''
+      const next = await api(`/config${suffix}`)
+      if (request === configRequestRef.current) {
+        setConfig(next)
+        setSelectedProvider(next.provider_id)
+        setError('')
+      }
+    } catch (err) {
+      if (request === configRequestRef.current) {
+        setSelectedProvider(config?.provider_id || '')
+        setError(`Cannot load scoring configuration. ${err.message}`)
+      }
+    } finally {
+      if (request === configRequestRef.current) setConfigLoading(false)
+    }
   }
   useEffect(() => { loadConfig() }, [])
+
+  function changeProvider(providerId) {
+    setSelectedProvider(providerId)
+    loadConfig(providerId)
+  }
 
   useEffect(() => {
     if (!review?.id || !isRunning(review)) return
@@ -123,12 +147,13 @@ export default function App() {
   }
 
   async function startReview() {
+    if (configLoading || !config?.configured || selectedProvider !== config.provider_id) return
     setLoading(true)
     setError('')
     setSelected(null)
     try {
-      const data = await api('/reviews', json({ workbook_id: workbook.workbook_id, sheet_name: sheetName, text_column: textColumn, id_column: idColumn, type_column: typeColumn }))
-      setReview({ id: data.id, status: 'queued', results: [], completed: 0, total: previewRows.length })
+      const data = await api('/reviews', json({ workbook_id: workbook.workbook_id, sheet_name: sheetName, text_column: textColumn, id_column: idColumn, type_column: typeColumn, provider: config.provider_id }))
+      setReview({ id: data.id, status: 'queued', results: [], completed: 0, total: previewRows.length, provider_id: config.provider_id, provider: config.provider, model: config.model })
       setFilter('all')
     } catch (err) { setError(err.message) }
     finally { setLoading(false) }
@@ -162,10 +187,19 @@ export default function App() {
 
   return <>
     <main aria-label="Requirements review">
-      <div className="workspace-tools"><button className="button button-white rules-trigger" onClick={() => setRulesOpen(true)} disabled={!config}><ListChecks size={17} />Review rules<span className="count">{config?.rules.length ?? '—'}</span></button><button className="icon-button" onClick={() => setHelpOpen(true)} aria-label="About scores"><CircleHelp size={19} /></button></div>
+      <div className="workspace-tools">
+        <div className="provider-settings" aria-busy={configLoading}>
+          <label className="provider-field"><span>Scoring provider</span><span className="select-wrap"><select value={selectedProvider} onChange={(event) => changeProvider(event.target.value)} disabled={!config || configLoading || loading || busy}>
+            {!selectedProvider && <option value="">{configLoading ? 'Loading providers…' : 'Select provider'}</option>}
+            {(config?.providers || []).map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+          </select><ChevronDown size={15} /></span></label>
+          <div className="provider-model"><span>Model</span><strong title={config?.model}>{configLoading ? 'Loading…' : config?.model || '—'}</strong></div>
+        </div>
+        <button className="button button-white rules-trigger" onClick={() => setRulesOpen(true)} disabled={!config}><ListChecks size={17} />Review rules<span className="count">{config?.rules.length ?? '—'}</span></button><button className="icon-button" onClick={() => setHelpOpen(true)} aria-label="About scores"><CircleHelp size={19} /></button>
+      </div>
 
-      {error && <div className="notice error" role="alert"><AlertCircle size={19} /><span>{error}</span>{!config && <button className="text-button" onClick={loadConfig}>Retry connection</button>}<button className="icon-button" onClick={() => setError('')} aria-label="Dismiss error"><X size={17} /></button></div>}
-      {config && !config.configured && <div className="notice setup"><CircleHelp size={18} /><span><strong>One thing before you review.</strong> Add your TypeSafe API key to the server’s <code>.env</code> file, then restart the server. You can explore your workbook now.</span></div>}
+      {error && <div className="notice error" role="alert"><AlertCircle size={19} /><span>{error}</span>{!config && <button className="text-button" onClick={() => loadConfig()}>Retry connection</button>}<button className="icon-button" onClick={() => setError('')} aria-label="Dismiss error"><X size={17} /></button></div>}
+      {config && !config.configured && <div className="notice setup"><CircleHelp size={18} /><span><strong>Before you review.</strong> {config.setup_message || `Configure ${config.provider} on the server to enable scoring.`} You can explore your workbook now.</span></div>}
 
       <input ref={inputRef} className="visually-hidden" type="file" accept=".xlsx" aria-label="Select requirements workbook" onChange={(event) => { if (event.target.files[0]) importFile(event.target.files[0]) }} disabled={loading || busy} />
 
@@ -190,28 +224,28 @@ export default function App() {
           </div>
           {!!review && !busy && <button className="text-button" disabled={loading} onClick={() => { setReview(null); setFilter('all') }}>Edit column selection</button>}
           <div className="rules-note"><ListChecks size={18} /><div><strong>{config?.rules.length} rules. One standard.</strong><p>Weighted using your rules workbook.</p><button className="text-button" onClick={() => setRulesOpen(true)}>View the checklist</button></div></div>
-          <button className="button button-primary review-button" disabled={loading || busy || !config?.configured || !textColumn || !sheet?.row_count} onClick={startReview}>{loading ? <LoaderCircle className="spin" size={17} /> : <CheckCheck size={18} />}{busy ? 'Review in progress' : review ? 'Run a new review' : 'Review requirements'}</button>
-          <p className="privacy-note">Reviewing sends requirement text and rules to TypeSafe. Results are saved locally as an Excel report.</p>
+          <button className="button button-primary review-button" disabled={loading || busy || configLoading || !config?.configured || selectedProvider !== config.provider_id || !textColumn || !sheet?.row_count} onClick={startReview}>{loading ? <LoaderCircle className="spin" size={17} /> : <CheckCheck size={18} />}{busy ? 'Review in progress' : review ? 'Run a new review' : 'Review requirements'}</button>
+          <p className="privacy-note">{config?.provider_id === 'ollama' ? 'Reviewing sends requirement text and rules to the configured Ollama server.' : `Reviewing sends requirement text and rules to ${config?.provider || 'the selected provider'}.`} Results are saved locally as an Excel report.</p>
         </aside>
 
         <section className="results-panel">
           <div className="stats"><div><span>{review ? 'REVIEWED' : 'IN THIS SHEET'}</span><strong>{review ? scored.length : sheet.row_count}<small>{review ? `/ ${review.total}` : 'rows'}</small></strong></div><div><span>AVERAGE QUALITY</span><strong>{average == null ? '—' : number(average)}<small>/ 10</small></strong></div><div><span>NEEDS ATTENTION</span><strong className={attention ? 'attention-number' : ''}>{review ? attention : '—'}<small>{review ? 'below 7' : 'not reviewed'}</small></strong></div></div>
-          {busy && <div className="progress-section" role="status"><div><span><LoaderCircle size={15} className="spin" />{review.report_saving ? 'Saving Excel report…' : `Checking against ${config?.rules.length} rules…`} <strong>{review.completed} of {review.total}</strong></span>{!review.report_saving && <button className="text-button" onClick={cancelReview}><Square size={12} />Stop review</button>}</div><progress max={review.total || 1} value={review.completed || 0} /></div>}
+          {busy && <div className="progress-section" role="status"><div><span><LoaderCircle size={15} className="spin" />{review.report_saving ? 'Saving Excel report…' : `Checking against ${review.rules?.length || config?.rules.length} rules…`} <strong>{review.completed} of {review.total}</strong></span>{!review.report_saving && <button className="text-button" onClick={cancelReview}><Square size={12} />Stop review</button>}</div><progress max={review.total || 1} value={review.completed || 0} /></div>}
           {review && !busy && <div className={`review-status ${review.status === 'failed' ? 'status-error' : ''}`} role="status">{review.status === 'failed' ? <AlertCircle size={16} /> : <Check size={16} />}<span>{review.status === 'completed' ? 'Review complete' : review.status === 'cancelled' ? 'Review stopped. Completed scores are available below.' : 'Review could not finish.'}{failed > 0 && ` ${failed} ${failed === 1 ? 'requirement could' : 'requirements could'} not be scored.`}{review.error && ` ${review.error}`}</span></div>}
           {review?.export_error && <div className="notice error export-error" role="alert"><AlertCircle size={17} /><span>{review.export_error}</span></div>}
-          <div className="table-heading"><div><h2>{review ? 'The review' : 'Your requirements'}</h2><span>{review?.report_ready ? 'Excel report saved. Download a copy when you need it.' : review?.report_saving ? 'Saving your Excel report…' : review ? 'Open a requirement to explore its rule scores.' : 'Check the selected columns, then start your review.'}</span></div>{!busy && review?.report_ready && <a className="button button-primary button-small" href={`/api/reviews/${review.id}/export.xlsx`} download={review.report_filename || 'requirement-review.xlsx'}><Download size={16} />Download Excel</a>}</div>
+          <div className="table-heading"><div><h2>{review ? 'The review' : 'Your requirements'}</h2><span>{review?.report_ready ? 'Excel report saved. Download a copy when you need it.' : review?.report_saving ? 'Saving your Excel report…' : review ? 'Open a requirement to explore its rule scores.' : 'Check the selected columns, then start your review.'}</span>{review && <span className="review-provider">{review.provider || 'Scoring provider'}{review.model && ` · ${review.model}`}</span>}</div>{!busy && review?.report_ready && <a className="button button-primary button-small" href={`/api/reviews/${review.id}/export.xlsx`} download={review.report_filename || 'requirement-review.xlsx'}><Download size={16} />Download Excel</a>}</div>
           <div className="table-tools"><label className="search"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Find a requirement…" aria-label="Find a requirement" />{query && <button className="icon-button" onClick={() => setQuery('')} aria-label="Clear search"><X size={14} /></button>}</label><div className="filters"><span className="select-wrap"><select value={filter} onChange={(event) => setFilter(event.target.value)} aria-label="Filter scores"><option value="all">All requirements</option><option value="attention">Needs attention · below 7</option><option value="good">Strong · 8 and above</option><option value="failed">Scoring failed</option></select><ChevronDown size={14} /></span><span className="select-wrap sort-select"><select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="Sort requirements"><option value="source">Source order</option><option value="lowest">Lowest score</option><option value="highest">Highest score</option></select><ChevronDown size={14} /></span></div></div>
           <div className="table-scroll"><table><thead><tr><th>REQUIREMENT</th><th className="score-heading">QUALITY</th><th className="row-action-heading"><span className="visually-hidden">Details</span></th></tr></thead><tbody>{visibleRows.map((result) => <tr key={`${result.sheet}-${result.row}`} className={result.score != null || result.status === 'failed' ? 'clickable-row' : ''}>
             <td><button className="requirement-button" onClick={() => { setSelected(result); setDetailsFilter(false) }}><span className="requirement-id">{result.id}<span>ROW {result.row}</span></span><span className="requirement-text">{result.text}</span></button></td><td className="score-cell">{result.status === 'failed' ? <span className="failed-badge">Failed</span> : <Score value={result.score} />}</td><td><button className="icon-button detail-button" onClick={() => { setSelected(result); setDetailsFilter(false) }} aria-label={`View ${result.id}`}><ChevronRight size={17} /></button></td>
           </tr>)}</tbody></table></div>
           {!visibleRows.length && <div className="table-empty"><Search size={24} /><h3>{busy && !results.length ? 'The first scores are on their way.' : 'No requirements found.'}</h3><p>{busy && !results.length ? 'Results appear here as each check completes.' : query || filter !== 'all' ? 'Try another search or score filter.' : 'Choose a column with requirement text, or check the type filter.'}</p>{(query || filter !== 'all') && <button className="text-button" onClick={() => { setQuery(''); setFilter('all') }}>Clear filters</button>}</div>}
-          <div className="table-footer"><span>{visibleRows.length} {visibleRows.length === 1 ? 'requirement' : 'requirements'} shown{!review && sheet.row_count > (sheet.preview?.length || 0) ? ' · preview only; all matching rows will be reviewed' : ''}</span><span><span className="tiny-dot" />{review ? 'Scored by TypeSafe Jev' : 'Ready when you are'}</span></div>
+          <div className="table-footer"><span>{visibleRows.length} {visibleRows.length === 1 ? 'requirement' : 'requirements'} shown{!review && sheet.row_count > (sheet.preview?.length || 0) ? ' · preview only; all matching rows will be reviewed' : ''}</span><span><span className="tiny-dot" />{review ? `Scored by ${review.provider || 'the selected provider'}` : 'Ready when you are'}</span></div>
         </section>
       </div>}
     </main>
 
     {rulesOpen && <Dialog title="The review checklist" onClose={() => setRulesOpen(false)} wide><p className="dialog-intro">{config.rules.length} rules from your rules workbook. Higher weights contribute more to the overall quality score.</p><div className="rule-list">{config.rules.map((rule) => <div className="rule-item" key={rule.id}><span className="rule-id">{rule.id}</span><p>{rule.description}</p><span className="weight">Weight {rule.weight}</span></div>)}</div></Dialog>}
-    {helpOpen && <Dialog title="A score with a clear basis" onClose={() => setHelpOpen(false)}><div className="help-content"><p>TypeSafe Jev checks each requirement against every rule in your rules workbook and returns a quality score from 1 to 10.</p><div className="score-guide"><span className="score good">8–10</span><div><strong>Strong</strong><p>Meets the rules well.</p></div><span className="score fair">6–7.9</span><div><strong>Room to improve</strong><p>Take a closer look at the lowest rule scores.</p></div><span className="score low">1–5.9</span><div><strong>Needs work</strong><p>Several parts may need a clearer statement.</p></div></div><p>The overall score is the weighted average of all rule scores. “Needs attention” highlights overall scores below 7.</p><p className="muted">Jev returns scores, rather than written explanations. Use the rule descriptions to guide your edits. Scores support engineering judgment; they do not verify technical correctness or compliance.</p></div></Dialog>}
+    {helpOpen && <Dialog title="A score with a clear basis" onClose={() => setHelpOpen(false)}><div className="help-content"><p>{config?.provider || 'The selected provider'} checks each requirement against every rule in your rules workbook and returns a quality score from 1 to 10.</p><div className="score-guide"><span className="score good">8–10</span><div><strong>Strong</strong><p>Meets the rules well.</p></div><span className="score fair">6–7.9</span><div><strong>Room to improve</strong><p>Take a closer look at the lowest rule scores.</p></div><span className="score low">1–5.9</span><div><strong>Needs work</strong><p>Several parts may need a clearer statement.</p></div></div><p>The overall score is the weighted average of all rule scores. “Needs attention” highlights overall scores below 7.</p><p className="muted">Both providers return typed scores and confidence, rather than written explanations. Use the rule descriptions to guide your edits. Each review keeps the provider and model it used, even if you switch providers afterward. Scores support engineering judgment; they do not verify technical correctness or compliance.</p></div></Dialog>}
     {selectedResult && <Dialog title="Requirement details" onClose={() => setSelected(null)} wide><div className="detail-summary"><div><span className="section-label">{selectedResult.id}</span><span className="detail-location">{selectedResult.sheet} · row {selectedResult.row}</span></div><Score value={selectedResult.score} large /></div><p className="full-requirement">{selectedResult.text}</p>{selectedResult.status === 'failed' && <div className="notice error"><AlertCircle size={18} /><span>{selectedResult.error || 'This requirement could not be scored. Start a new review to try again.'}</span></div>}{selectedResult.rules?.length ? <><div className="detail-rules-heading"><h3>Rule scores <span>Lowest first</span></h3><label className="checkbox"><input type="checkbox" checked={detailsFilter} onChange={(event) => setDetailsFilter(event.target.checked)} />Below 7 only</label></div><div className="detail-rules">{selectedRules.map((rule) => <div className="detail-rule" key={rule.rule_id}><div><span className="rule-id">{rule.rule_id}</span><Score value={rule.score} /></div><p>{ruleMap[rule.rule_id]?.description || rule.description || 'Rule description unavailable.'}</p><div className="rule-meter"><span className={scoreClass(rule.score)} style={{ width: `${rule.score * 10}%` }} /></div><span className="rule-meta">Weight {rule.weight ?? ruleMap[rule.rule_id]?.weight}{Number.isFinite(rule.confidence) ? ` · ${Math.round(rule.confidence * 100)}% confidence` : ''}</span></div>)}{!selectedRules.length && <p className="muted">Every rule scored 7 or higher.</p>}</div></> : selectedResult.status !== 'failed' && <p className="muted detail-unscored">This requirement has not been reviewed yet.</p>}</Dialog>}
   </>
 }

@@ -5,9 +5,9 @@ from contextlib import asynccontextmanager
 import csv
 from datetime import datetime, timezone
 from io import StringIO
-import os
 from pathlib import Path
 import time
+from typing import Literal
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import reports, scoring
+from .settings import PROVIDER_NAMES, ProviderConfigurationError, get_settings
 from .workbooks import MAX_UPLOAD_BYTES, WorkbookError, load_rules, read_workbook, select_requirements
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,12 +30,11 @@ MAX_REVIEWS = 10
 MAX_ACTIVE_REVIEWS = 3
 
 
-def configured():
-    return os.getenv("TYPESAFE_API_KEY", "").strip() not in {"", "*", "your-api-key", "your_api_key_here"}
-
-
-def model_name():
-    return os.getenv("TYPESAFE_DEFAULT_MODEL", "jev-latest").strip() or "jev-latest"
+def provider_settings(provider=None):
+    try:
+        return get_settings(provider)
+    except ProviderConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 def get_rules():
@@ -90,7 +90,7 @@ store = Store()
 
 @asynccontextmanager
 async def lifespan(app):
-    app.state.provider_slots = asyncio.Semaphore(3)
+    app.state.provider_slots = {"jev": asyncio.Semaphore(3), "ollama": asyncio.Semaphore(1)}
     yield
     tasks = list(store.tasks.values())
     for task in tasks:
@@ -124,8 +124,16 @@ def health():
 
 
 @app.get("/api/config")
-def config():
-    return {"provider": "TypeSafe Jev", "model": model_name(), "configured": configured(),
+def config(provider: Literal["jev", "ollama"] | None = None):
+    selected = provider_settings(provider)
+    providers = []
+    for provider_id, name in PROVIDER_NAMES.items():
+        try:
+            providers.append(get_settings(provider_id).public())
+        except ProviderConfigurationError:
+            providers.append({"id": provider_id, "name": name, "model": "", "configured": False})
+    return {"provider_id": selected.id, "provider": selected.name, "model": selected.model,
+            "configured": selected.configured, "setup_message": selected.setup_message, "providers": providers,
             "rules": get_rules(), "sample_available": sample_path() is not None}
 
 
@@ -161,9 +169,10 @@ class ReviewRequest(BaseModel):
     text_column: str = Field(min_length=1, max_length=4)
     id_column: str | None = Field(default=None, max_length=4)
     type_column: str | None = Field(default=None, max_length=4)
+    provider: Literal["jev", "ollama"] | None = None
 
 
-async def run_review(job, requirements, rules, model):
+async def run_review(job, requirements, rules, settings):
     job["status"] = "running"
     queue = asyncio.Queue()
     for index, requirement in enumerate(requirements):
@@ -180,13 +189,13 @@ async def run_review(job, requirements, rules, model):
                 if fatal_error:
                     result = {**requirement, "score": None, "status": "failed", "error": fatal_error, "rules": []}
                 else:
-                    async with app.state.provider_slots:
+                    async with app.state.provider_slots[settings.id]:
                         result = await scoring.score_requirement(client, requirement, rules)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                error = scoring.safe_provider_error(exc)
-                if "Authentication" in type(exc).__name__ or "Permission" in type(exc).__name__:
+                error = scoring.safe_provider_error(exc, settings.name)
+                if scoring.is_fatal_error(exc):
                     fatal_error = error
                 result = {**requirement, "score": None, "status": "failed", "error": error, "rules": []}
             result_slots[index] = result
@@ -195,8 +204,8 @@ async def run_review(job, requirements, rules, model):
             queue.task_done()
 
     try:
-        async with scoring.make_client(model) as client:
-            await asyncio.gather(*(worker(client) for _ in range(min(3, len(requirements)))))
+        async with scoring.make_client(settings) as client:
+            await asyncio.gather(*(worker(client) for _ in range(min(settings.concurrency, len(requirements)))))
         failures = sum(r["status"] == "failed" for r in job["results"])
         final_status = "failed" if failures == len(requirements) else "completed"
         job["error"] = (job["results"][0]["error"] if failures == len(requirements) else
@@ -206,7 +215,7 @@ async def run_review(job, requirements, rules, model):
         job["error"] = "Review stopped. Completed results are still available."
     except Exception as exc:
         final_status = "failed"
-        job["error"] = scoring.safe_provider_error(exc)
+        job["error"] = scoring.safe_provider_error(exc, settings.name)
     finally:
         if job["results"]:
             job["report_saving"] = True
@@ -228,8 +237,9 @@ async def run_review(job, requirements, rules, model):
 
 @app.post("/api/reviews", status_code=202)
 async def create_review(request: ReviewRequest):
-    if not configured():
-        raise HTTPException(503, "Add your TYPESAFE_API_KEY to the project .env file and restart the backend to enable scoring.")
+    settings = provider_settings(request.provider)
+    if not settings.configured:
+        raise HTTPException(503, settings.setup_message)
     workbook = store.workbook(request.workbook_id)
     try:
         requirements = select_requirements(workbook, request.sheet_name, request.text_column, request.id_column, request.type_column)
@@ -248,10 +258,11 @@ async def create_review(request: ReviewRequest):
     key = uuid4().hex
     job = {"id": key, "status": "queued", "filename": workbook.filename, "total": len(requirements), "completed": 0,
            "error": None, "results": [], "created_at": datetime.now(timezone.utc).isoformat(),
-           "model": model_name(), "rules": rules, "report_ready": False, "report_saving": False,
+           "provider_id": settings.id, "provider": settings.name, "model": settings.model,
+           "rules": rules, "report_ready": False, "report_saving": False,
            "export_error": None, "report_filename": reports.report_filename(key)}
     store.reviews[key] = (time.monotonic(), job)
-    task = asyncio.create_task(run_review(job, requirements, rules, job["model"]))
+    task = asyncio.create_task(run_review(job, requirements, rules, settings))
     store.tasks[key] = task
     return {"id": key}
 

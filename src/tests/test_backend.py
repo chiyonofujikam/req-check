@@ -102,10 +102,10 @@ def test_zero_weight_rules_are_retained_but_need_a_positive_total():
 
 def test_scoring_maps_zero_based_levels_and_uses_weights():
     class Client:
-        async def system_one(self, **request):
-            assert request["state"] == {"requirement": "Test statement"}
+        async def assess(self, **request):
+            assert request["state"]["requirement"] == "Test statement"
             assert set(request["questions"]) == {"R1", "R2"}
-            return SimpleNamespace(scores={"R1": SimpleNamespace(score=0, confidence=.8), "R2": SimpleNamespace(score=9, confidence=.9)})
+            return {"R1": {"score": 0, "confidence": .8}, "R2": {"score": 9, "confidence": .9}}
 
     rules = [{"id": "R1", "description": "Rule one", "weight": 1}, {"id": "R2", "description": "Rule two", "weight": 3}]
     result = asyncio.run(scoring.score_requirement(Client(), {"id": "REQ", "text": "Test statement", "row": 1, "sheet": "S"}, rules))
@@ -115,8 +115,8 @@ def test_scoring_maps_zero_based_levels_and_uses_weights():
 
 def test_missing_rule_result_is_not_accepted():
     class Client:
-        async def system_one(self, **request):
-            return SimpleNamespace(scores={})
+        async def assess(self, **request):
+            return {}
     with pytest.raises(scoring.ScoringError, match="coverage"):
         asyncio.run(scoring.score_requirement(Client(), {"text": "Test"}, [{"id": "R1", "description": "Rule", "weight": 1}]))
 
@@ -133,6 +133,7 @@ def report_directory(monkeypatch):
 
 @pytest.fixture
 def api(monkeypatch, report_directory):
+    monkeypatch.setenv("SCORING_PROVIDER", "jev")
     monkeypatch.setattr(main, "store", main.Store())
     monkeypatch.setattr(main, "get_rules", lambda: [{"id": "R1", "description": "Use active voice.", "weight": 10}])
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
@@ -168,9 +169,9 @@ def test_review_returns_each_source_row_and_safe_export(api, data, monkeypatch):
             return self
         async def __aexit__(self, *args):
             return None
-        async def system_one(self, **request):
+        async def assess(self, **request):
             await asyncio.sleep(.005)
-            return SimpleNamespace(scores={"R1": SimpleNamespace(score=7, confidence=.9)})
+            return {"R1": {"score": 7, "confidence": .9}}
 
     monkeypatch.setattr(scoring, "make_client", lambda model: Client())
     created = api.post("/api/reviews", json=upload(api, data))
@@ -217,7 +218,7 @@ def test_cancellation_retains_results_and_stops_processing(api, data, monkeypatc
             return self
         async def __aexit__(self, *args):
             return None
-        async def system_one(self, **request):
+        async def assess(self, **request):
             await asyncio.sleep(3600)
 
     monkeypatch.setattr(scoring, "make_client", lambda model: Client())
@@ -239,10 +240,10 @@ def test_partial_provider_failure_keeps_successes_and_does_not_invent_a_score(ap
             return self
         async def __aexit__(self, *args):
             return None
-        async def system_one(self, **request):
+        async def assess(self, **request):
             if "alarm" in request["state"]["requirement"]:
                 raise RuntimeError("Provider error with sensitive request detail")
-            return SimpleNamespace(scores={"R1": SimpleNamespace(score=6.5, confidence=.9)})
+            return {"R1": {"score": 6.5, "confidence": .9}}
 
     monkeypatch.setattr(scoring, "make_client", lambda model: Client())
     review_id = api.post("/api/reviews", json=upload(api, data)).json()["id"]
@@ -265,13 +266,63 @@ def test_provider_errors_never_expose_raw_error_text():
     assert "SECRET" not in scoring.safe_provider_error(error)
 
 
+def test_provider_configuration_can_select_local_without_a_cloud_key(api, monkeypatch):
+    monkeypatch.setenv("OLLAMA_MODEL", " kev:4b-q4_K_M ")
+    response = api.get("/api/config?provider=ollama")
+    assert response.status_code == 200
+    metadata = response.json()
+    assert metadata["provider_id"] == "ollama"
+    assert metadata["provider"] == "Ollama"
+    assert metadata["model"] == "kev:4b-q4_K_M"
+    assert metadata["configured"] is True
+    assert metadata["setup_message"] is None
+    assert {provider["id"] for provider in metadata["providers"]} == {"jev", "ollama"}
+    assert "api_key" not in response.text
+    assert api.get("/api/config?provider=unsupported").status_code == 422
+
+
+def test_local_review_uses_an_immutable_provider_and_model_snapshot(api, data, monkeypatch):
+    monkeypatch.setenv("OLLAMA_MODEL", "kev:4b-q4_K_M")
+    captured = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return None
+        async def assess(self, **request):
+            await asyncio.sleep(.005)
+            return {"R1": {"type": "score", "score": 8, "confidence": .9}}
+
+    def factory(settings):
+        captured.append(settings)
+        return Client()
+
+    monkeypatch.setattr(scoring, "make_client", factory)
+    selection = {**upload(api, data), "provider": "ollama"}
+    response = api.post("/api/reviews", json=selection)
+    assert response.status_code == 202
+    monkeypatch.setenv("OLLAMA_MODEL", "changed-after-the-review-started")
+    review = wait_for_review(api, response.json()["id"])
+    assert review["status"] == "completed"
+    assert review["provider_id"] == captured[0].id == "ollama"
+    assert review["provider"] == "Ollama"
+    assert review["model"] == captured[0].model == "kev:4b-q4_K_M"
+    assert captured[0].api_key == ""
+    assert all(result["score"] == 9 for result in review["results"])
+    saved = load_workbook(BytesIO(api.get(f"/api/reviews/{review['id']}/export.xlsx").content))
+    assert "Provider: Ollama" in saved["Rules"]["B4"].value
+    assert "Model: kev:4b-q4_K_M" in saved["Rules"]["B4"].value
+    saved.close()
+
+
 def install_provider(monkeypatch, answer):
     class Client:
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
             return None
-        async def system_one(self, **request):
+        async def assess(self, **request):
             return await answer(request["state"]["requirement"])
     monkeypatch.setenv("TYPESAFE_API_KEY", "test-only-key")
     monkeypatch.setattr(scoring, "make_client", lambda model: Client())
@@ -340,7 +391,7 @@ def test_excel_download_survives_review_expiry_and_rejects_invalid_ids(api, repo
 
 def test_report_is_saved_before_review_becomes_completed(api, data, monkeypatch, report_directory):
     async def answer(text):
-        return SimpleNamespace(scores={"R1": SimpleNamespace(score=7, confidence=.9)})
+        return {"R1": {"score": 7, "confidence": .9}}
     install_provider(monkeypatch, answer)
     entered = threading.Event()
     release = threading.Event()
@@ -371,7 +422,7 @@ def test_report_is_saved_before_review_becomes_completed(api, data, monkeypatch,
 
 def test_report_save_failure_preserves_successful_scores(api, data, monkeypatch):
     async def answer(text):
-        return SimpleNamespace(scores={"R1": SimpleNamespace(score=7, confidence=.9)})
+        return {"R1": {"score": 7, "confidence": .9}}
     install_provider(monkeypatch, answer)
 
     def fail_save(*args):
@@ -389,7 +440,7 @@ def test_report_save_failure_preserves_successful_scores(api, data, monkeypatch)
 def test_cancelled_review_saves_completed_rows(api, data, monkeypatch):
     async def answer(text):
         if "current time" in text:
-            return SimpleNamespace(scores={"R1": SimpleNamespace(score=7, confidence=.9)})
+            return {"R1": {"score": 7, "confidence": .9}}
         await asyncio.sleep(3600)
     install_provider(monkeypatch, answer)
     review_id = api.post("/api/reviews", json=upload(api, data)).json()["id"]

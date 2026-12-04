@@ -127,7 +127,7 @@ def save_report(job: dict, directory: Path, status: str) -> Path:
     rules = workbook.create_sheet("Rules")
     prepare_sheet(rules, "Review rules", ["Rule ID", "Description", "Weight"])
     rules.merge_cells("B4:D4")
-    set_value(rules, 4, 2, f"Review status: {status}. Model: {job['model']}. Created: {job['created_at']}.")
+    set_value(rules, 4, 2, f"Review status: {status}. Provider: {job.get('provider', 'TypeSafe Jev')}. Model: {job['model']}. Created: {job['created_at']}.")
     rules.row_dimensions[4].height = 28
     rules.column_dimensions["B"].width = 16
     rules.column_dimensions["C"].width = 100
