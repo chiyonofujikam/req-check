@@ -4,33 +4,42 @@ A minimal requirements review app built with **React JavaScript** and **FastAPI*
 
 The interface includes automatic sheet/column detection, an import preview, live review progress, search and score filters, per-rule details, cancellation, and automatic Excel reports. No database is needed.
 
-## Run on Windows
+## Run with Docker Compose
 
-Requires [uv](https://docs.astral.sh/uv/getting-started/installation/) and Node.js **22.12+** (Node 24 also works). uv manages the backend's Python environment and dependencies; Python 3.12 is selected in `backend/.python-version`.
+Requires Docker Desktop running with Linux containers. Python, uv, Node.js, and the React build are managed inside the Docker image.
 
 ```powershell
-# From this repository:
-uv sync --project backend --locked
-npm.cmd --prefix frontend install
-npm.cmd --prefix frontend run build
+# From this repository, create the configuration only if it does not exist:
 if (-not (Test-Path .env)) { Copy-Item .env-example .env }
 ```
 
-Set `TYPESAFE_API_KEY` in `.env` to your actual TypeSafe key. Keep this file private. Optionally set `TYPESAFE_DEFAULT_MODEL`; it defaults to `jev-latest`. Restart the backend after changing environment settings.
+Set `TYPESAFE_API_KEY` in `.env` to your actual TypeSafe key. Keep this file private. Optionally set `TYPESAFE_DEFAULT_MODEL`; it defaults to `jev-latest`.
 
 ```powershell
-.\start.ps1
+docker compose up --build
 ```
 
-Open **http://127.0.0.1:8000**. The script serves the built React app and the API from one FastAPI process. If PowerShell blocks scripts, run the equivalent command directly:
+Open **http://127.0.0.1:8000**. Compose stays attached to your terminal and shows the app logs. Press **Ctrl+C** to stop the app. To remove the stopped container and its network:
 
 ```powershell
-uv run --project backend --locked --no-dev --no-active uvicorn backend.main:app --host 127.0.0.1 --port 8000
+docker compose down
 ```
 
-`start.ps1` also supports the project-local uv installation at `.runtime/uv/uv.exe`, if present. It syncs the locked runtime dependencies into `backend/.venv` before starting. If the frontend is already built, you can run the script directly. Import and preview work without an API key; scoring requires a valid key and an account with access to Jev.
+Set `APP_PORT=8001` in `.env` if port 8000 is occupied, then open http://127.0.0.1:8001. Run `docker compose up --build` again after code or configuration changes.
 
-You do not need to activate a virtual environment. Startup always uses `backend/.venv`, even when a different environment is active. The server runs in your current terminal and stays there until you press **Ctrl+C**. If the port is occupied, stop the existing server in its original terminal, or choose another port with `.\start.ps1 -Port 8001`.
+The single `app` service runs FastAPI and serves the built React UI. The `misc/` and `inputs/` directories are mounted read-only; `outputs/` is writable, so saved Excel reports remain on your computer after containers stop or are removed. Credentials are supplied at runtime and excluded from the image build. Import and preview work without an API key; scoring requires a valid key and an account with access to Jev.
+
+## Project layout
+
+```text
+src/             FastAPI application, uv project, lockfile, and tests
+ui/              React JavaScript application and npm lockfile
+misc/rules.xlsx  Review rules and weights
+inputs/          Optional sample workbooks
+outputs/reviews/ Automatically saved Excel reports
+Dockerfile       React build and uv-managed Python runtime
+compose.yaml     Local startup, configuration, ports, and persistent files
+```
 
 ## Use the app
 
@@ -59,36 +68,55 @@ Jev returns typed scores, not written explanations or rewrites. The interface hi
 
 Uses the [official TypeSafe Python SDK](https://github.com/typesafe-ai/typesafe-sdk-python) and [Score primitive](https://docs.typesafe.ai/primitives/score). API credentials remain on the backend. Requirement text and rule descriptions are transmitted to the configured TypeSafe API when a review starts.
 
+## Cleanup
+
+Stop the app with **Ctrl+C**, then run the native Windows batch script:
+
+```bat
+cleanup.bat --dry-run
+cleanup.bat
+```
+
+It removes local Python environments, `node_modules`, UI builds, Python bytecode, `.pytest_cache` at project/application/test roots and nested under `src/` or `ui/`, other tool caches, coverage files, logs, and `.runtime` (including the portable uv/Python tools). Source files, `.env`, dependency lockfiles, inputs, rules, and saved Excel reports are preserved. Docker Compose can rebuild without these host files.
+
+```bat
+cleanup.bat --reports
+cleanup.bat --docker
+cleanup.bat --docker --reports
+```
+
+`--reports` also deletes `outputs/`, including saved Excel reports. `--docker` removes this project's Compose containers, network, and local images; it does not prune global Docker caches or other projects. Options can be combined with `--dry-run`. Windows deletion errors remain visible; linked, inaccessible, or in-use paths are reported with a nonzero exit code. The script does not run PowerShell or require Python, uv, or Node.js.
+
 ## Development
 
 Run two terminals from the repository root:
 
 ```powershell
 # Terminal 1: FastAPI, with API docs at /docs
-uv run --project backend --locked --no-active uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+uv run --project src --locked --no-active uvicorn src.main:app --reload --host 127.0.0.1 --port 8000
 
 # Terminal 2: React, with hot reload and /api proxy
-npm.cmd --prefix frontend run dev
+npm.cmd --prefix ui run dev
 ```
 
-Open http://127.0.0.1:5173. Rebuild the frontend after changes when using the single-server `start.ps1` mode.
+For this optional host development workflow, install uv and Node.js 22.12+ first, then run `uv sync --project src --locked` and `npm.cmd --prefix ui ci`. Open http://127.0.0.1:5173. Stop the Compose service first if it occupies port 8000.
 
 ```powershell
-uv run --project backend --locked --no-active python -m pytest backend\tests -q
-npm.cmd --prefix frontend run build
+uv run --project src --locked --no-active python -m pytest src\tests -q
+npm.cmd --prefix ui run build
 ```
 
-Backend dependencies are declared in `backend/pyproject.toml` and pinned in the committed `backend/uv.lock`. Test dependencies live in the `dev` group, which uv includes by default; the production startup command excludes that group. Run these commands from the repository root:
+Backend dependencies are declared in `src/pyproject.toml` and pinned in the committed `src/uv.lock`. Test dependencies live in the `dev` group, which uv includes by default; the Docker image installs runtime dependencies only. Run these commands from the repository root:
 
 ```powershell
-uv add --project backend <package>
-uv add --project backend --dev <test-package>
-uv remove --project backend <package>
-uv lock --project backend --upgrade
-uv sync --project backend --locked
+uv add --project src <package>
+uv add --project src --dev <test-package>
+uv remove --project src <package>
+uv lock --project src --upgrade
+uv sync --project src --locked
 ```
 
-Commit both `pyproject.toml` and `uv.lock` after dependency changes. Use `--locked` for setup, startup, and tests so a stale lockfile is reported instead of silently changed. The former root `.venv` is no longer used by these commands.
+Commit both `src/pyproject.toml` and `src/uv.lock` after dependency changes, and commit `ui/package-lock.json` when UI dependencies change. Use `--locked` for setup and tests so a stale lockfile is reported instead of silently changed. Host Python environments and `node_modules` are excluded from Docker builds.
 
 ## Local storage and limits
 

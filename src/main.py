@@ -311,19 +311,19 @@ async def export_review(review_id: str):
                     headers={"Content-Disposition": 'attachment; filename="requirement-review.csv"'})
 
 
-FRONTEND = ROOT / "frontend" / "dist"
-if (FRONTEND / "index.html").exists():
-    assets = FRONTEND / "assets"
+UI_DIST = ROOT / "ui" / "dist"
+if (UI_DIST / "index.html").exists():
+    assets = UI_DIST / "assets"
     if assets.exists():
         app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
     @app.get("/", include_in_schema=False)
-    def frontend():
-        return FileResponse(FRONTEND / "index.html")
+    def ui():
+        return FileResponse(UI_DIST / "index.html")
 
     @app.get("/favicon.svg", include_in_schema=False)
     def favicon():
-        path = FRONTEND / "favicon.svg"
+        path = UI_DIST / "favicon.svg"
         if not path.exists():
             raise HTTPException(404, "Icon not found.")
         return FileResponse(path, media_type="image/svg+xml")

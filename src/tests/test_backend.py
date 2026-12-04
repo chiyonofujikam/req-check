@@ -10,8 +10,8 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook as ExcelWorkbook, load_workbook
 import pytest
 
-from backend import main, reports, scoring
-from backend.workbooks import WorkbookError, load_rules, read_workbook, select_requirements
+from src import main, reports, scoring
+from src.workbooks import WorkbookError, load_rules, read_workbook, select_requirements
 
 
 def excel_bytes(sheets):
