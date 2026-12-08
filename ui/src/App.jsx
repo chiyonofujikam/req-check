@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Check, CheckCheck, FileSpreadsheet, Upload, ChevronDown, ChevronRight, X, Search, Download, SlidersHorizontal, CircleHelp, LoaderCircle, AlertCircle, ListChecks, Square } from 'lucide-react'
+import OllamaModels from './OllamaModels'
+import ApiCalls from './ApiCalls'
 
 async function api(path, options = {}) {
   const response = await fetch(`/api${path}`, options)
@@ -48,6 +50,8 @@ export default function App() {
   const [config, setConfig] = useState(null)
   const [configLoading, setConfigLoading] = useState(true)
   const [selectedProvider, setSelectedProvider] = useState('')
+  const [selectedModel, setSelectedModel] = useState('')
+  const [modelBusy, setModelBusy] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [workbook, setWorkbook] = useState(null)
@@ -62,12 +66,14 @@ export default function App() {
   const [dragging, setDragging] = useState(false)
   const [rulesOpen, setRulesOpen] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [apiCallsOpen, setApiCallsOpen] = useState(false)
   const [selected, setSelected] = useState(null)
   const [detailsFilter, setDetailsFilter] = useState(false)
   const [advanced, setAdvanced] = useState(false)
   const inputRef = useRef(null)
   const configRequestRef = useRef(0)
   const busy = isRunning(review)
+  const modelReady = config?.provider_id !== 'ollama' || (!modelBusy && !!selectedModel)
   const sheet = workbook?.sheets.find((item) => item.name === sheetName)
 
   async function loadConfig(providerId) {
@@ -147,13 +153,14 @@ export default function App() {
   }
 
   async function startReview() {
-    if (configLoading || !config?.configured || selectedProvider !== config.provider_id) return
+    if (configLoading || !config?.configured || selectedProvider !== config.provider_id || !modelReady) return
     setLoading(true)
     setError('')
     setSelected(null)
     try {
-      const data = await api('/reviews', json({ workbook_id: workbook.workbook_id, sheet_name: sheetName, text_column: textColumn, id_column: idColumn, type_column: typeColumn, provider: config.provider_id }))
-      setReview({ id: data.id, status: 'queued', results: [], completed: 0, total: previewRows.length, provider_id: config.provider_id, provider: config.provider, model: config.model })
+      const model = config.provider_id === 'ollama' ? selectedModel : config.model
+      const data = await api('/reviews', json({ workbook_id: workbook.workbook_id, sheet_name: sheetName, text_column: textColumn, id_column: idColumn, type_column: typeColumn, provider: config.provider_id, ...(config.provider_id === 'ollama' ? { model } : {}) }))
+      setReview({ id: data.id, status: 'queued', results: [], completed: 0, total: previewRows.length, provider_id: config.provider_id, provider: config.provider, model })
       setFilter('all')
     } catch (err) { setError(err.message) }
     finally { setLoading(false) }
@@ -188,12 +195,15 @@ export default function App() {
   return <>
     <main aria-label="Requirements review">
       <div className="workspace-tools">
+        <button className="button button-white button-small" onClick={() => setApiCallsOpen(true)} disabled={!review?.id}>API calls</button>
         <div className="provider-settings" aria-busy={configLoading}>
-          <label className="provider-field"><span>Scoring provider</span><span className="select-wrap"><select value={selectedProvider} onChange={(event) => changeProvider(event.target.value)} disabled={!config || configLoading || loading || busy}>
+          <label className="provider-field"><span>Scoring provider</span><span className="select-wrap"><select value={selectedProvider} onChange={(event) => changeProvider(event.target.value)} disabled={!config || configLoading || loading || busy || modelBusy}>
             {!selectedProvider && <option value="">{configLoading ? 'Loading providers…' : 'Select provider'}</option>}
             {(config?.providers || []).map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
           </select><ChevronDown size={15} /></span></label>
-          <div className="provider-model"><span>Model</span><strong title={config?.model}>{configLoading ? 'Loading…' : config?.model || '—'}</strong></div>
+          {!configLoading && selectedProvider === 'ollama' && config?.provider_id === 'ollama'
+            ? <OllamaModels defaultModel={config.model} value={selectedModel} onChange={setSelectedModel} disabled={loading || busy} onBusyChange={setModelBusy} />
+            : <div className="provider-model"><span>Model name</span><strong title={config?.model}>{configLoading ? 'Loading…' : config?.model || '—'}</strong></div>}
         </div>
         <button className="button button-white rules-trigger" onClick={() => setRulesOpen(true)} disabled={!config}><ListChecks size={17} />Review rules<span className="count">{config?.rules.length ?? '—'}</span></button><button className="icon-button" onClick={() => setHelpOpen(true)} aria-label="About scores"><CircleHelp size={19} /></button>
       </div>
@@ -224,7 +234,7 @@ export default function App() {
           </div>
           {!!review && !busy && <button className="text-button" disabled={loading} onClick={() => { setReview(null); setFilter('all') }}>Edit column selection</button>}
           <div className="rules-note"><ListChecks size={18} /><div><strong>{config?.rules.length} rules. One standard.</strong><p>Weighted using your rules workbook.</p><button className="text-button" onClick={() => setRulesOpen(true)}>View the checklist</button></div></div>
-          <button className="button button-primary review-button" disabled={loading || busy || configLoading || !config?.configured || selectedProvider !== config.provider_id || !textColumn || !sheet?.row_count} onClick={startReview}>{loading ? <LoaderCircle className="spin" size={17} /> : <CheckCheck size={18} />}{busy ? 'Review in progress' : review ? 'Run a new review' : 'Review requirements'}</button>
+          <button className="button button-primary review-button" disabled={loading || busy || configLoading || !config?.configured || selectedProvider !== config.provider_id || !modelReady || !textColumn || !sheet?.row_count} onClick={startReview}>{loading ? <LoaderCircle className="spin" size={17} /> : <CheckCheck size={18} />}{busy ? 'Review in progress' : review ? 'Run a new review' : 'Review requirements'}</button>
           <p className="privacy-note">{config?.provider_id === 'ollama' ? 'Reviewing sends requirement text and rules to the configured Ollama server.' : `Reviewing sends requirement text and rules to ${config?.provider || 'the selected provider'}.`} Results are saved locally as an Excel report.</p>
         </aside>
 
@@ -243,6 +253,7 @@ export default function App() {
         </section>
       </div>}
     </main>
+    {apiCallsOpen && review?.id && <Dialog title="Model API calls" onClose={() => setApiCallsOpen(false)} wide><ApiCalls key={review.id} review={review} /></Dialog>}
 
     {rulesOpen && <Dialog title="The review checklist" onClose={() => setRulesOpen(false)} wide><p className="dialog-intro">{config.rules.length} rules from your rules workbook. Higher weights contribute more to the overall quality score.</p><div className="rule-list">{config.rules.map((rule) => <div className="rule-item" key={rule.id}><span className="rule-id">{rule.id}</span><p>{rule.description}</p><span className="weight">Weight {rule.weight}</span></div>)}</div></Dialog>}
     {helpOpen && <Dialog title="A score with a clear basis" onClose={() => setHelpOpen(false)}><div className="help-content"><p>{config?.provider || 'The selected provider'} checks each requirement against every rule in your rules workbook and returns a quality score from 1 to 10.</p><div className="score-guide"><span className="score good">8–10</span><div><strong>Strong</strong><p>Meets the rules well.</p></div><span className="score fair">6–7.9</span><div><strong>Room to improve</strong><p>Take a closer look at the lowest rule scores.</p></div><span className="score low">1–5.9</span><div><strong>Needs work</strong><p>Several parts may need a clearer statement.</p></div></div><p>The overall score is the weighted average of all rule scores. “Needs attention” highlights overall scores below 7.</p><p className="muted">Both providers return typed scores and confidence, rather than written explanations. Use the rule descriptions to guide your edits. Each review keeps the provider and model it used, even if you switch providers afterward. Scores support engineering judgment; they do not verify technical correctness or compliance.</p></div></Dialog>}

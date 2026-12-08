@@ -31,7 +31,9 @@ The single `app` service runs FastAPI and serves the built React UI. The `misc/`
 
 ## Choose a scoring provider
 
-Use the **Scoring provider** dropdown to switch between **Ollama** and **TypeSafe Jev** for each review. The selected model is shown beside it. Switching the dropdown does not require restarting the app. Existing results keep the provider and model that produced them, including in the Excel report.
+Use the **Scoring provider** dropdown to switch between **Ollama** and **TypeSafe Jev** for each review. For Ollama, **Model name** lists the installed local models that advertise the **decision** capability. Select a model for the next review, or refresh the list after installing a model outside the app. Switching providers or models does not require restarting the app. Existing results keep the provider and model that produced them, including in the Excel report.
+
+Click **Pull model**, enter an exact Ollama library tag such as `tev1:4b-q4_K_M`, and click **Pull model** in the dialog. The app shows download progress, checks the downloaded model's decision capability, refreshes the list, and selects it for the next review. **Stop download** interrupts the request; pulling the same tag again lets Ollama resume available partial downloads. Downloads are stored on the configured Ollama server and persist independently of the app container. Only one pull runs through the app at a time. General chat, embedding-only, and cloud models cannot be selected for reviews.
 
 For local Kev, set these values in `.env`:
 
@@ -43,7 +45,7 @@ OLLAMA_DOCKER_BASE_URL=http://host.docker.internal:11434
 OLLAMA_TIMEOUT_SECONDS=180
 ```
 
-The model tag must exactly match the installed Ollama model. Host development uses `OLLAMA_BASE_URL`; Docker Compose sets the container's address from `OLLAMA_DOCKER_BASE_URL`. Local Ollama requests are limited to one at a time to avoid competing for model memory.
+`OLLAMA_MODEL` supplies the initial model selection when that model is installed. The **Model name** dropdown selects a different model for a review without changing `.env`. Host development uses `OLLAMA_BASE_URL`; Docker Compose sets the container's address from `OLLAMA_DOCKER_BASE_URL`. Local Ollama scoring requests are limited to one at a time to avoid competing for model memory.
 
 To make Jev the default, keep the Ollama settings and change:
 
@@ -81,6 +83,10 @@ Saved reports remain on disk after the server restarts or the in-memory review e
 Only the first five data rows appear in the import preview. The backend reviews **all matching nonblank rows**, up to 500 requirements per review. Source row numbers keep repeated requirement IDs distinguishable.
 
 ## Scoring
+
+The API viewer defaults to **Show repeated scales once**: identical criteria in requests and legends in responses are displayed once with references. This is a display format; **Copy raw JSON** and **Download JSON** preserve the captured wire payload. System One requires each score question to carry its own criteria array, so the outgoing API request retains all ten level descriptions per rule. The shared assessment task and review policy are sent once in the state; each question's instructions contain only its rule description.
+
+After starting a review, open **API calls** to inspect the actual model HTTP traffic for Ollama or TypeSafe Jev. Select a call to see its requirement row, endpoint, HTTP status, elapsed time, request JSON, and response JSON. The viewer updates during the review and includes retries and failed requests. Copy either body or download the selected call as JSON. Authorization headers are never captured; configured API keys and credential fields are redacted from bodies. Traces expire with the in-memory review and are not written into Excel reports. Capture is bounded to 500 calls and approximately 8 MB per review; large bodies are marked as truncated, and omitted calls are counted. New reviews record calls automatically.
 
 `misc/rules.xlsx` is the authoritative rule source. It must have `Rule ID`, `Description`, and `Weight` columns, unique IDs, and nonnegative weights with a positive total. All rules are scored, including zero-weight rules; a weight of zero means the rule does not contribute to the overall score. The supplied rules workbook contains 48 checks. Embedded rule sheets in uploaded files do not replace these rules. Edit the rule workbook to change the checklist; new reviews load the current rules and retain their own snapshot for export.
 

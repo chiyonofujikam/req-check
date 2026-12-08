@@ -3,8 +3,10 @@
 import asyncio
 from contextlib import asynccontextmanager
 import csv
+from dataclasses import replace
 from datetime import datetime, timezone
 from io import StringIO
+import json
 from pathlib import Path
 import time
 from typing import Literal
@@ -13,11 +15,13 @@ from uuid import uuid4
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import reports, scoring
+from .api_calls import CallLog
+from .ollama_models import OllamaModelManager, validate_model_name
 from .settings import PROVIDER_NAMES, ProviderConfigurationError, get_settings
 from .workbooks import MAX_UPLOAD_BYTES, WorkbookError, load_rules, read_workbook, select_requirements
 
@@ -54,11 +58,13 @@ class Store:
         self.workbooks = {}
         self.reviews = {}
         self.tasks = {}
+        self.call_logs = {}
 
     def prune(self):
         cutoff = time.monotonic() - TTL_SECONDS
         self.workbooks = {key: value for key, value in self.workbooks.items() if value[0] >= cutoff}
         self.reviews = {key: value for key, value in self.reviews.items() if value[0] >= cutoff or value[1]["status"] in {"queued", "running"}}
+        self.call_logs = {key: value for key, value in self.call_logs.items() if key in self.reviews}
 
     def add_workbook(self, workbook):
         self.prune()
@@ -91,6 +97,7 @@ store = Store()
 @asynccontextmanager
 async def lifespan(app):
     app.state.provider_slots = {"jev": asyncio.Semaphore(3), "ollama": asyncio.Semaphore(1)}
+    app.state.ollama_pull_lock = asyncio.Lock()
     yield
     tasks = list(store.tasks.values())
     for task in tasks:
@@ -137,6 +144,52 @@ def config(provider: Literal["jev", "ollama"] | None = None):
             "rules": get_rules(), "sample_available": sample_path() is not None}
 
 
+@app.get("/api/ollama/models")
+async def ollama_models():
+    settings = provider_settings("ollama")
+    async with OllamaModelManager(settings) as manager:
+        models = await manager.list_models()
+    return {"models": models, "default_model": settings.model}
+
+
+class PullModelRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=256)
+
+
+class PullModelResponse(StreamingResponse):
+    def __init__(self, content, lock):
+        super().__init__(content, media_type="application/x-ndjson",
+                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        self.pull_lock = lock
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                # Also runs if the client disconnects before the body starts.
+                self.pull_lock.release()
+
+
+@app.post("/api/ollama/pull")
+async def pull_ollama_model(request: PullModelRequest):
+    name = validate_model_name(request.model)
+    settings = provider_settings("ollama")
+    lock = app.state.ollama_pull_lock
+    if lock.locked():
+        raise HTTPException(409, "Another Ollama model is being pulled. Wait for it to finish.")
+    await lock.acquire()
+
+    async def progress():
+        async with OllamaModelManager(settings) as manager:
+            async for event in manager.pull_model(name):
+                yield json.dumps(event, separators=(",", ":")) + "\n"
+
+    return PullModelResponse(progress(), lock)
+
+
 @app.post("/api/workbooks")
 async def upload_workbook(file: UploadFile = File(...)):
     try:
@@ -170,10 +223,13 @@ class ReviewRequest(BaseModel):
     id_column: str | None = Field(default=None, max_length=4)
     type_column: str | None = Field(default=None, max_length=4)
     provider: Literal["jev", "ollama"] | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 async def run_review(job, requirements, rules, settings):
     job["status"] = "running"
+    call_log = CallLog(settings.api_key)
+    store.call_logs[job["id"]] = call_log
     queue = asyncio.Queue()
     for index, requirement in enumerate(requirements):
         queue.put_nowait((index, requirement))
@@ -190,7 +246,8 @@ async def run_review(job, requirements, rules, settings):
                     result = {**requirement, "score": None, "status": "failed", "error": fatal_error, "rules": []}
                 else:
                     async with app.state.provider_slots[settings.id]:
-                        result = await scoring.score_requirement(client, requirement, rules)
+                        with call_log.bind(requirement):
+                            result = await scoring.score_requirement(client, requirement, rules)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -240,6 +297,12 @@ async def create_review(request: ReviewRequest):
     settings = provider_settings(request.provider)
     if not settings.configured:
         raise HTTPException(503, settings.setup_message)
+    if request.model is not None:
+        if settings.id != "ollama":
+            raise HTTPException(400, "Model selection is available for the Ollama provider.")
+        async with OllamaModelManager(settings) as manager:
+            model = await manager.validate_model(request.model)
+        settings = replace(settings, model=model)
     workbook = store.workbook(request.workbook_id)
     try:
         requirements = select_requirements(workbook, request.sheet_name, request.text_column, request.id_column, request.type_column)
@@ -255,6 +318,7 @@ async def create_review(request: ReviewRequest):
         if removable is None:
             raise HTTPException(429, "Review capacity reached. Try again shortly.")
         del store.reviews[removable]
+        store.call_logs.pop(removable, None)
     key = uuid4().hex
     job = {"id": key, "status": "queued", "filename": workbook.filename, "total": len(requirements), "completed": 0,
            "error": None, "results": [], "created_at": datetime.now(timezone.utc).isoformat(),
@@ -270,6 +334,22 @@ async def create_review(request: ReviewRequest):
 @app.get("/api/reviews/{review_id}")
 async def get_review(review_id: str):
     return store.review(review_id)
+
+
+@app.get("/api/reviews/{review_id}/calls")
+async def review_calls(review_id: str):
+    store.review(review_id)
+    log = store.call_logs.get(review_id)
+    return log.summaries() if log else {"calls": [], "omitted": 0}
+
+
+@app.get("/api/reviews/{review_id}/calls/{call_id}")
+async def review_call(review_id: str, call_id: int):
+    store.review(review_id)
+    log = store.call_logs.get(review_id)
+    if log is None or call_id < 1 or call_id > len(log.calls):
+        raise HTTPException(404, "API call not found.")
+    return {key: value for key, value in log.calls[call_id - 1].items() if key != "_started"}
 
 
 @app.post("/api/reviews/{review_id}/cancel")

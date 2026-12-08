@@ -113,6 +113,22 @@ def test_scoring_maps_zero_based_levels_and_uses_weights():
     assert result["score"] == 7.75
 
 
+def test_scoring_shares_task_in_state_and_preserves_all_ten_criteria():
+    class Client:
+        async def assess(self, **request):
+            assert "Assess the requirement against each supplied rule" in request["state"]["review_policy"]
+            assert request["questions"]["R1"]["instructions"] == "Use active voice."
+            assert request["questions"]["R2"]["instructions"] == "Use units."
+            for question in request["questions"].values():
+                assert question["criteria"] == scoring.CRITERIA
+                assert len(question["criteria"]) == 10
+            return {key: {"score": 7, "confidence": .9} for key in request["questions"]}
+    rules = [{"id": "R1", "description": "Use active voice.", "weight": 1},
+             {"id": "R2", "description": "Use units.", "weight": 1}]
+    result = asyncio.run(scoring.score_requirement(Client(), {"text": "Test"}, rules))
+    assert result["score"] == 8
+
+
 def test_missing_rule_result_is_not_accepted():
     class Client:
         async def assess(self, **request):

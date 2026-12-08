@@ -5,6 +5,7 @@ import json
 
 import httpx
 
+from ..api_calls import HTTP_HOOKS
 from .base import ProviderError
 
 MAX_QUESTIONS = 64
@@ -21,7 +22,8 @@ class OllamaProvider:
         self.client = None
 
     async def __aenter__(self):
-        self.client = httpx.AsyncClient(timeout=self.settings.timeout, transport=self.transport, trust_env=False)
+        self.client = httpx.AsyncClient(timeout=self.settings.timeout, transport=self.transport, trust_env=False,
+                                       event_hooks=HTTP_HOOKS)
         return self
 
     async def __aexit__(self, *args):
