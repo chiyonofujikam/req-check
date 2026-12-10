@@ -50,7 +50,7 @@ function matchingName(models, name) {
   return ''
 }
 
-export default function OllamaModels({ defaultModel, value, onChange, disabled, onBusyChange }) {
+export default function OllamaModels({ defaultModel, baseUrl = '', value, onChange, disabled, onBusyChange }) {
   const [models, setModels] = useState([])
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState('')
@@ -78,7 +78,7 @@ export default function OllamaModels({ defaultModel, value, onChange, disabled, 
     setLoading(true)
     setListError('')
     try {
-      const response = await fetch('/api/ollama/models', { signal: controller.signal })
+      const response = await fetch(`/api/ollama/models${baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ''}`, { signal: controller.signal })
       if (!response.ok) throw await responseError(response)
       const data = await response.json()
       if (!Array.isArray(data.models) || data.models.some((model) => typeof model.name !== 'string')) throw new Error('The server returned an invalid model list.')
@@ -111,7 +111,7 @@ export default function OllamaModels({ defaultModel, value, onChange, disabled, 
       pullController.current?.abort()
       onBusyChange(false)
     }
-  }, [defaultModel])
+  }, [defaultModel, baseUrl])
 
   useEffect(() => { onBusyChange(loading || pulling) }, [loading, pulling, onBusyChange])
   useEffect(() => {
@@ -133,7 +133,7 @@ export default function OllamaModels({ defaultModel, value, onChange, disabled, 
     try {
       const response = await fetch('/api/ollama/pull', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: tag.trim() }), signal: controller.signal,
+        body: JSON.stringify({ model: tag.trim(), base_url: baseUrl || null }), signal: controller.signal,
       })
       if (!response.ok) throw await responseError(response)
       const name = await readPull(response, (next) => {
@@ -176,8 +176,8 @@ export default function OllamaModels({ defaultModel, value, onChange, disabled, 
       <div className="dialog-heading"><h2 id={headingId}>Pull an Ollama model</h2><button type="button" className="icon-button" onClick={() => setOpen(false)} aria-label="Close model download" autoFocus><X size={20} /></button></div>
       <form className="model-pull-form" onSubmit={pullModel}>
         <p>Enter a model tag from the Ollama library. Requirement reviews need a model with the <strong>decision</strong> capability.</p>
-        <label className="field"><span>Model tag</span><input value={tag} onChange={(event) => setTag(event.target.value)} placeholder="tev1:4b-q4_K_M" maxLength={200} disabled={pulling || disabled} required autoCapitalize="none" autoCorrect="off" spellCheck={false} /></label>
-        <div className="model-examples"><span>Examples:</span>{['kev:4b-q4_K_M', 'tev1:4b-q4_K_M', 'd1-omni:600m-bf16'].map((name) => <button type="button" className="text-button" key={name} disabled={pulling || disabled} onClick={() => { setTag(name); setPullError(''); setSuccess('') }}>{name}</button>)}</div>
+        <label className="field"><span>Model tag</span><input value={tag} onChange={(event) => setTag(event.target.value)} placeholder="nimble" maxLength={200} disabled={pulling || disabled} required autoCapitalize="none" autoCorrect="off" spellCheck={false} /></label>
+        <div className="model-examples"><span>Examples:</span>{['nimble', 'kev:4b-q4_K_M', 'tev1:4b-q4_K_M'].map((name) => <button type="button" className="text-button" key={name} disabled={pulling || disabled} onClick={() => { setTag(name); setPullError(''); setSuccess('') }}>{name}</button>)}</div>
         <p className="model-pull-note">The model downloads to your Ollama server. Downloads can take several minutes and require free disk space.</p>
         {pulling && <div className="model-pull-progress" role="status" aria-live="polite"><div><LoaderCircle size={16} className="spin" /><span>{progress?.status || 'Downloading…'}</span>{percent != null && <strong>{percent}%</strong>}</div>{percent != null ? <progress aria-label="Current model layer download" max={100} value={percent} /> : <progress aria-label="Downloading model" />}<p>{percent != null ? 'Progress for the current download layer.' : 'Waiting for Ollama…'}</p></div>}
         {pullError && <div className="notice error" role="alert"><AlertCircle size={17} /><span>{pullError}</span></div>}

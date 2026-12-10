@@ -1,153 +1,230 @@
-"""Persist immutable review snapshots as Excel workbooks."""
+"""Shared lossless JSON, row-oriented CSV and auditable XLSX exports."""
 
-import math
-import os
-from pathlib import Path
+import csv
+import json
 import re
-import tempfile
+from io import BytesIO, StringIO
+from pathlib import Path
 
 from openpyxl import Workbook
-from openpyxl.formatting.rule import ColorScaleRule
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from .catalogue import build_catalogue
+
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+PUBLIC_FIELDS = (
+    "id",
+    "status",
+    "filename",
+    "total",
+    "completed",
+    "created_at",
+    "provider_id",
+    "provider",
+    "model",
+    "metadata",
+    "rules",
+    "rules_source",
+    "issues",
+    "results",
+    "error",
+    "connection",
+    "compare",
+    "comparison_provider",
+    "comparison_model",
+    "comparison_results",
+    "comparison",
+    "comparison_error",
+    "comparison_connection",
+    "comparison_completed",
+)
 
 
-def report_path(directory: Path, review_id: str) -> Path:
+def contract(job):
+    # Runtime clients/settings (and their credentials) are never part of exports.
+    return {key: job[key] for key in PUBLIC_FIELDS if key in job}
+
+
+def export_json(job):
+    return json.dumps(contract(job), ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+
+def safe_csv(value):
+    value = str(value if value is not None else "")
+    return "'" + value if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else value
+
+
+def display(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    return value
+
+
+def check_rows(job, results=None):
+    metadata = job.get("metadata", {})
+    for requirement in results if results is not None else job.get("results", []):
+        for record in requirement.get("rules", []):
+            yield {
+                "run_id": metadata.get("run_id", job.get("id")),
+                "requirement_id": requirement.get("id"),
+                "requirement_text": requirement.get("text"),
+                "sheet": requirement.get("sheet"),
+                "row": requirement.get("row"),
+                **record,
+                "policy": metadata.get("policy"),
+                "uncertainty": metadata.get("uncertainty"),
+                "input_identity": metadata.get("input_identity"),
+                "context_identity": metadata.get("context_identity"),
+                "rules_identity": metadata.get("rules_identity"),
+                "cache_identity": requirement.get("cache_identity"),
+            }
+
+
+def export_csv(job):
+    rows = list(check_rows(job))
+    rows.extend(
+        {**row, "comparison_provider_result": True}
+        for row in check_rows(job, job.get("comparison_results", []))
+    )
+    headers = list(dict.fromkeys(key for row in rows for key in row))
+    if not headers:
+        headers = ["requirement_id", "rule_id", "status", "applied_penalty"]
+    stream = StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow([safe_csv(display(row.get(key))) for key in headers])
+    return "\ufeff" + stream.getvalue()
+
+
+def report_path(directory, review_id):
     if re.fullmatch(r"[0-9a-f]{32}", review_id) is None:
         raise ValueError("Invalid review ID.")
-    return directory / f"{review_id}.xlsx"
+    return Path(directory) / f"{review_id}.xlsx"
 
 
-def report_filename(review_id: str) -> str:
+def report_filename(review_id):
     return f"requirement-review-{review_id[:8]}.xlsx"
 
 
-def set_value(sheet, row, column, value):
-    cell = sheet.cell(row, column, value)
-    # Workbook-provided text must remain text, including strings beginning '='.
-    if isinstance(value, str):
-        cell.data_type = "s"
-    cell.font = Font(name="Helvetica Neue", size=10, color="34413A")
-    cell.alignment = Alignment(vertical="center", wrap_text=True)
-    return cell
-
-
-def wrapped_lines(value, characters_per_line):
-    return sum(max(1, math.ceil(len(line) / characters_per_line)) for line in str(value or "").split("\n"))
-
-
-def prepare_sheet(sheet, title, headers):
-    sheet.sheet_view.showGridLines = False
-    sheet.column_dimensions["A"].width = 2
-    title_cell = set_value(sheet, 2, 2, title)
-    title_cell.font = Font(name="Helvetica Neue", size=14, bold=True, color="26372C")
-    sheet.row_dimensions[2].height = 23
-    set_value(sheet, 3, 2, sheet.title)
-    sheet.row_dimensions[3].height = 14
-    for column in range(2, len(headers) + 2):
-        sheet.cell(2, column).border = Border(bottom=Side(style="thin", color="DAE1DC"))
-    for column, header in enumerate(headers, 2):
-        cell = set_value(sheet, 6, column, header)
-        cell.font = Font(name="Helvetica Neue", size=10, bold=True, color="34413A")
-        cell.fill = PatternFill("solid", fgColor="E8ECE8")
-        cell.alignment = Alignment(vertical="center", wrap_text=True)
-    sheet.row_dimensions[6].height = 30
-    sheet.freeze_panes = "C7"
-    sheet.print_options.horizontalCentered = False
-    sheet.sheet_properties.pageSetUpPr.fitToPage = True
-    sheet.page_setup.orientation = "landscape"
-    sheet.page_setup.paperSize = sheet.PAPERSIZE_A3
-    sheet.page_setup.fitToWidth = 1
-    sheet.page_setup.fitToHeight = 0
-    sheet.print_title_rows = "1:6"
-
-
-def save_report(job: dict, directory: Path, status: str) -> Path:
-    """Write to a private temporary file, then publish the complete workbook."""
-    destination = report_path(directory, job["id"])
-    directory.mkdir(parents=True, exist_ok=True)
+def export_xlsx(job):
     workbook = Workbook()
+    workbook.remove(workbook.active)
     workbook.properties.creator = "Reqcheck"
     workbook.properties.title = "Requirement quality review"
-    workbook.properties.subject = job["filename"]
-    workbook.calculation.calcMode = "autoNoTable"
-    workbook.calculation.iterate = True
-    workbook.calculation.iterateCount = 100
-    workbook.calculation.iterateDelta = 0.001
+    overflow = []
 
-    results = workbook.active
-    results.title = "Results"
-    rule_ids = [rule["id"] for rule in job["rules"]]
-    headers = ["Requirement ID", "Requirement", "Source sheet", "Source row", "Quality score (1-10)", "Status", "Error", *rule_ids]
-    prepare_sheet(results, "Requirement quality review", headers)
-    results.freeze_panes = "D7"
-    results.merge_cells("B4:H4")
-    set_value(results, 4, 2, job["filename"])
-    results.row_dimensions[4].height = 28
-    results.column_dimensions["B"].width = 27
-    results.column_dimensions["C"].width = 80
-    results.column_dimensions["D"].width = 20
-    results.column_dimensions["E"].width = 13
-    results.column_dimensions["F"].width = 19
-    results.column_dimensions["G"].width = 15
-    results.column_dimensions["H"].width = 48
-    for index in range(9, len(headers) + 2):
-        results.column_dimensions[get_column_letter(index)].width = 13
-    for row_index, result in enumerate(job["results"], 7):
-        scores = {rule["rule_id"]: rule["score"] for rule in result["rules"]}
-        values = [result["id"], result["text"], result["sheet"], result["row"], result["score"],
-                  result["status"], result["error"], *[scores.get(rule_id) for rule_id in rule_ids]]
-        for column, value in enumerate(values, 2):
-            cell = set_value(results, row_index, column, value)
-            if column == 6 or column >= 9:
-                cell.number_format = "0.00"
-                cell.alignment = Alignment(vertical="center", horizontal="right")
-            if row_index % 2 == 0:
-                cell.fill = PatternFill("solid", fgColor="F4F6F4")
-        lines = max(wrapped_lines(result["text"], 85), wrapped_lines(result["error"], 48), 1)
-        results.row_dimensions[row_index].height = min(409, max(28, lines * 15))
-    last_row = max(6, 6 + len(job["results"]))
-    last_column = get_column_letter(len(headers) + 1)
-    results.auto_filter.ref = f"B6:{last_column}{last_row}"
-    # Print a readable summary; individual rule columns remain available in Excel.
-    results.print_area = f"B2:H{last_row}"
-    if last_row >= 7:
-        ranges = [f"F7:F{last_row}"]
-        if rule_ids:
-            ranges.append(f"I7:{last_column}{last_row}")
-        for score_range in ranges:
-            results.conditional_formatting.add(score_range, ColorScaleRule(
-                start_type="num", start_value=1, start_color="F1D4CC",
-                mid_type="num", mid_value=6, mid_color="F5ECD6",
-                end_type="num", end_value=10, end_color="DAEACF",
-            ))
+    def table(name, rows, headers=None):
+        rows = list(rows)
+        headers = headers or list(dict.fromkeys(key for row in rows for key in row)) or ["No records"]
+        sheet = workbook.create_sheet(name)
+        sheet.sheet_view.showGridLines = False
+        sheet.append(headers)
+        for cell in sheet[1]:
+            cell.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="254A40")
+        for row_index, row in enumerate(rows, 2):
+            for column, key in enumerate(headers, 1):
+                value = display(row.get(key))
+                if isinstance(value, str) and len(value) > 32767:
+                    ref = f"{name}!{get_column_letter(column)}{row_index}"
+                    for offset in range(0, len(value), 30000):
+                        overflow.append(
+                            {
+                                "source_cell": ref,
+                                "part": offset // 30000 + 1,
+                                "text": value[offset : offset + 30000],
+                            }
+                        )
+                    value = f"Complete value in Long text, source_cell={ref}; concatenate parts in order."
+                cell = sheet.cell(row_index, column, value)
+                if isinstance(value, str):
+                    cell.data_type = "s"
+                cell.font = Font(name="Calibri", size=10, color="253B34")
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                if row_index % 2 == 0:
+                    cell.fill = PatternFill("solid", fgColor="F0F5F2")
+            sheet.row_dimensions[row_index].height = min(
+                120,
+                max(
+                    15,
+                    15
+                    * max(
+                        (
+                            len(str(row.get(k) or "")) // (78 if "text" in k or "description" in k else 40)
+                            + 1
+                            for k in headers
+                        ),
+                        default=1,
+                    ),
+                ),
+            )
+        for column, header in enumerate(headers, 1):
+            sheet.column_dimensions[get_column_letter(column)].width = (
+                80
+                if header
+                in {"requirement_text", "text", "description", "value", "pass_criteria", "fail_criteria"}
+                else 28
+            )
+        sheet.freeze_panes = "C2"
+        sheet.auto_filter.ref = sheet.dimensions
+        sheet.row_dimensions[1].height = 30
+        sheet.print_title_rows = "1:1"
+        sheet.page_setup.orientation = "landscape"
+        sheet.page_setup.fitToWidth = 1
+        return sheet
 
-    rules = workbook.create_sheet("Rules")
-    prepare_sheet(rules, "Review rules", ["Rule ID", "Description", "Weight"])
-    rules.merge_cells("B4:D4")
-    set_value(rules, 4, 2, f"Review status: {status}. Provider: {job.get('provider', 'TypeSafe Jev')}. Model: {job['model']}. Created: {job['created_at']}.")
-    rules.row_dimensions[4].height = 28
-    rules.column_dimensions["B"].width = 16
-    rules.column_dimensions["C"].width = 100
-    rules.column_dimensions["D"].width = 14
-    for row_index, rule in enumerate(job["rules"], 7):
-        for column, value in enumerate([rule["id"], rule["description"], rule["weight"]], 2):
-            set_value(rules, row_index, column, value)
-        rules.cell(row_index, 4).number_format = "0.##"
-        rules.row_dimensions[row_index].height = min(409, max(28, wrapped_lines(rule["description"], 110) * 15))
-    rules.auto_filter.ref = f"B6:D{max(6, 6 + len(job['rules']))}"
-    rules.print_area = f"B2:D{max(6, 6 + len(job['rules']))}"
+    summary_fields = (
+        "id",
+        "text",
+        "sheet",
+        "row",
+        "confirmed_penalty",
+        "unresolved_count",
+        "failed_checks",
+        "zero_weight_failures",
+        "applicable_checks",
+        "not_applicable_checks",
+        "evaluation_coverage",
+        "zero_confirmed_penalty",
+        "all_applicable_satisfied",
+        "evaluation_incomplete",
+        "runtime_seconds",
+        "status",
+        "error",
+    )
+    table(
+        "Summary",
+        ({k: result.get(k) for k in summary_fields} for result in job.get("results", [])),
+        list(summary_fields),
+    )
+    table("Checks", check_rows(job))
+    table("Rules", build_catalogue(job.get("rules", []), job.get("metadata", {}).get("policy")))
+    metadata = {
+        **job.get("metadata", {}),
+        "status": job.get("status"),
+        "provider": job.get("provider"),
+        "requested_model": job.get("model"),
+        "filename": job.get("filename"),
+        "issues": job.get("issues", []),
+    }
+    table("Run", ({"setting": key, "value": value} for key, value in metadata.items()))
+    if job.get("comparison_results"):
+        table("Comparison checks", check_rows(job, job["comparison_results"]))
+        table("Disagreements", job.get("comparison", []))
+    if overflow:
+        table("Long text", overflow)
+    stream = BytesIO()
+    workbook.save(stream)
+    workbook.close()
+    return stream.getvalue()
 
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile(prefix=f".{job['id']}-", suffix=".xlsx", dir=directory, delete=False) as temporary:
-            temporary_path = Path(temporary.name)
-        workbook.save(temporary_path)
-        os.replace(temporary_path, destination)
-    finally:
-        workbook.close()
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+
+def save_report(job, directory, status):
+    destination = report_path(directory, job["id"])
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_bytes(export_xlsx({**job, "status": status}))
+    temporary.replace(destination)
     return destination

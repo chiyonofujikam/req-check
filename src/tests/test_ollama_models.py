@@ -1,19 +1,19 @@
 """Model management contracts against an in-memory Ollama HTTP server."""
 
 import asyncio
-from io import BytesIO
 import json
 import threading
 import time
+from io import BytesIO
 
+import httpx
+import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-import httpx
 from openpyxl import Workbook
-import pytest
 from starlette.requests import ClientDisconnect
 
-from src import main, scoring
+from src import main
 from src.ollama_models import OllamaModelManager
 from src.settings import get_settings
 
@@ -37,16 +37,27 @@ class Chunks(httpx.AsyncByteStream):
 
 def installed_model_response(request, capabilities=None):
     if request.url.path == "/api/tags":
-        return httpx.Response(200, json={"models": [
-            {"name": "kev:4b-q4_K_M", "size": 2700000000},
-            {"name": "tev1:0.8b-bf16", "size": 1600000000},
-            {"name": "qwen3:1.7b", "size": 1400000000},
-            {"name": "embeddinggemma:latest", "size": 621000000},
-        ]})
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {"name": "kev:4b-q4_K_M", "size": 2700000000},
+                    {"name": "tev1:0.8b-bf16", "size": 1600000000},
+                    {"name": "qwen3:1.7b", "size": 1400000000},
+                    {"name": "embeddinggemma:latest", "size": 621000000},
+                ]
+            },
+        )
     assert request.url.path == "/api/show"
     model = json.loads(request.content)["model"]
     if capabilities is None:
-        capabilities = ["decision"] if model.startswith(("kev:", "tev1:")) else ["embedding"] if model.startswith("embeddinggemma:") else ["completion"]
+        capabilities = (
+            ["decision"]
+            if model.startswith(("kev:", "tev1:"))
+            else ["embedding"]
+            if model.startswith("embeddinggemma:")
+            else ["completion"]
+        )
     return httpx.Response(200, json={"capabilities": capabilities})
 
 
@@ -58,7 +69,9 @@ def test_model_list_includes_only_installed_decision_models():
         return installed_model_response(request)
 
     async def run():
-        async with OllamaModelManager(get_settings("ollama"), transport=httpx.MockTransport(handler)) as manager:
+        async with OllamaModelManager(
+            get_settings("ollama"), transport=httpx.MockTransport(handler)
+        ) as manager:
             return await manager.list_models()
 
     models = asyncio.run(run())
@@ -96,7 +109,9 @@ def test_management_uses_native_api_when_scoring_base_has_v1_suffix(monkeypatch)
         return installed_model_response(request)
 
     async def run():
-        async with OllamaModelManager(get_settings("ollama"), transport=httpx.MockTransport(handler)) as manager:
+        async with OllamaModelManager(
+            get_settings("ollama"), transport=httpx.MockTransport(handler)
+        ) as manager:
             assert await manager.list_models()
             assert await manager.validate_model("kev:4b-q4_K_M") == "kev:4b-q4_K_M"
 
@@ -106,9 +121,16 @@ def test_management_uses_native_api_when_scoring_base_has_v1_suffix(monkeypatch)
 
 def test_remote_model_alias_cannot_be_used_for_a_local_review():
     async def run():
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
-            "capabilities": ["decision"], "remote_host": "https://ollama.com", "remote_model": "clef",
-        }))
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "capabilities": ["decision"],
+                    "remote_host": "https://ollama.com",
+                    "remote_model": "clef",
+                },
+            )
+        )
         async with OllamaModelManager(get_settings("ollama"), transport=transport) as manager:
             with pytest.raises(HTTPException) as error:
                 await manager.validate_model("my-cloud-alias:latest")
@@ -117,10 +139,16 @@ def test_remote_model_alias_cannot_be_used_for_a_local_review():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("status,capabilities,expected", [(404, [], 404), (200, ["completion", "tools"], 400)])
+@pytest.mark.parametrize(
+    "status,capabilities,expected", [(404, [], 404), (200, ["completion", "tools"], 400)]
+)
 def test_validation_rejects_missing_models_and_general_chat_models(status, capabilities, expected):
     async def run():
-        transport = httpx.MockTransport(lambda request: httpx.Response(status, json={"capabilities": capabilities, "error": "SECRET upstream detail"}))
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                status, json={"capabilities": capabilities, "error": "SECRET upstream detail"}
+            )
+        )
         async with OllamaModelManager(get_settings("ollama"), transport=transport) as manager:
             with pytest.raises(HTTPException) as error:
                 await manager.validate_model("qwen3:4b")
@@ -135,7 +163,9 @@ def test_unreachable_ollama_produces_a_safe_actionable_error():
         raise httpx.ConnectError("SECRET credentials and private server detail", request=request)
 
     async def run():
-        async with OllamaModelManager(get_settings("ollama"), transport=httpx.MockTransport(handler)) as manager:
+        async with OllamaModelManager(
+            get_settings("ollama"), transport=httpx.MockTransport(handler)
+        ) as manager:
             with pytest.raises(HTTPException) as error:
                 await manager.list_models()
             assert error.value.status_code == 503
@@ -152,17 +182,22 @@ def test_pull_preserves_progress_across_chunks_and_validates_before_success():
         paths.append(request.url.path)
         if request.url.path == "/api/pull":
             assert json.loads(request.content) == {"model": "tev1:latest", "stream": True}
-            return httpx.Response(200, stream=Chunks(
-                b'{"status":"pulling manifest"}\n{"sta',
-                b'tus":"pulling weights","total":100,"completed":25}\n',
-                b'{"status":"success"}\n',
-            ))
+            return httpx.Response(
+                200,
+                stream=Chunks(
+                    b'{"status":"pulling manifest"}\n{"sta',
+                    b'tus":"pulling weights","total":100,"completed":25}\n',
+                    b'{"status":"success"}\n',
+                ),
+            )
         assert request.url.path == "/api/show"
         assert json.loads(request.content)["model"] == "tev1:latest"
         return httpx.Response(200, json={"capabilities": ["decision"]})
 
     async def run():
-        async with OllamaModelManager(get_settings("ollama"), transport=httpx.MockTransport(handler)) as manager:
+        async with OllamaModelManager(
+            get_settings("ollama"), transport=httpx.MockTransport(handler)
+        ) as manager:
             return [event async for event in manager.pull_model("tev1")]
 
     events = asyncio.run(run())
@@ -179,7 +214,9 @@ def test_pulled_chat_model_is_not_reported_as_ready_for_review():
         return httpx.Response(200, json={"capabilities": ["completion"]})
 
     async def run():
-        async with OllamaModelManager(get_settings("ollama"), transport=httpx.MockTransport(handler)) as manager:
+        async with OllamaModelManager(
+            get_settings("ollama"), transport=httpx.MockTransport(handler)
+        ) as manager:
             return [event async for event in manager.pull_model("qwen3:4b")]
 
     events = asyncio.run(run())
@@ -188,19 +225,24 @@ def test_pulled_chat_model_is_not_reported_as_ready_for_review():
     assert not any(event.get("status") == "success" for event in events)
 
 
-@pytest.mark.parametrize("content", [
-    b'{"status":"pulling manifest"}\n',
-    b'{"error":"SECRET private upstream failure"}\n',
-    b'not valid JSON\n',
-    b'{"status":42}\n',
-])
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"status":"pulling manifest"}\n',
+        b'{"error":"SECRET private upstream failure"}\n',
+        b"not valid JSON\n",
+        b'{"status":42}\n',
+    ],
+)
 def test_incomplete_or_failed_pull_stream_never_becomes_success(content):
     def handler(request):
         assert request.url.path == "/api/pull"
         return httpx.Response(200, stream=Chunks(content))
 
     async def run():
-        async with OllamaModelManager(get_settings("ollama"), transport=httpx.MockTransport(handler)) as manager:
+        async with OllamaModelManager(
+            get_settings("ollama"), transport=httpx.MockTransport(handler)
+        ) as manager:
             return [event async for event in manager.pull_model("tev1:4b-q4_K_M")]
 
     events = asyncio.run(run())
@@ -213,13 +255,19 @@ def test_incomplete_or_failed_pull_stream_never_becomes_success(content):
 def api(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "store", main.Store())
     monkeypatch.setattr(main, "REPORTS_DIR", tmp_path)
-    monkeypatch.setattr(main, "get_rules", lambda: [{"id": "R1", "description": "Use active voice.", "weight": 10}])
+    monkeypatch.setattr(
+        main, "get_rules", lambda: [{"id": "R1", "description": "Use active voice.", "weight": 10}]
+    )
     with TestClient(main.app) as client:
         yield client
 
 
 def install_model_server(monkeypatch, handler):
-    monkeypatch.setattr(main, "OllamaModelManager", lambda settings: OllamaModelManager(settings, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(
+        main,
+        "OllamaModelManager",
+        lambda settings: OllamaModelManager(settings, transport=httpx.MockTransport(handler)),
+    )
 
 
 def upload_selection(api):
@@ -233,7 +281,12 @@ def upload_selection(api):
     workbook.close()
     response = api.post("/api/workbooks", files={"file": ("requirements.xlsx", stream.getvalue())})
     assert response.status_code == 200
-    return {"workbook_id": response.json()["workbook_id"], "sheet_name": "Requirements", "text_column": "B", "id_column": "A"}
+    return {
+        "workbook_id": response.json()["workbook_id"],
+        "sheet_name": "Requirements",
+        "text_column": "B",
+        "id_column": "A",
+    }
 
 
 def test_model_api_lists_decision_models_and_returns_selected_default(api, monkeypatch):
@@ -244,7 +297,9 @@ def test_model_api_lists_decision_models_and_returns_selected_default(api, monke
     assert {model["name"] for model in response.json()["models"]} == {"kev:4b-q4_K_M", "tev1:0.8b-bf16"}
 
 
-@pytest.mark.parametrize("model", ["../kev", "https://ollama.com/kev", "kev:cloud", "kev:9b-cloud", "", "kev\nother"])
+@pytest.mark.parametrize(
+    "model", ["../kev", "https://ollama.com/kev", "kev:cloud", "kev:9b-cloud", "", "kev\nother"]
+)
 def test_pull_api_rejects_invalid_or_cloud_model_names_without_downloading(api, monkeypatch, model):
     def handler(request):
         pytest.fail("Invalid model names must not start a pull.")
@@ -257,7 +312,9 @@ def test_pull_api_rejects_invalid_or_cloud_model_names_without_downloading(api, 
 def test_pull_api_returns_ndjson_ready_event(api, monkeypatch):
     def handler(request):
         if request.url.path == "/api/pull":
-            return httpx.Response(200, stream=Chunks(b'{"status":"pulling manifest"}\n{"status":"success"}\n'))
+            return httpx.Response(
+                200, stream=Chunks(b'{"status":"pulling manifest"}\n{"status":"success"}\n')
+            )
         return httpx.Response(200, json={"capabilities": ["decision"]})
 
     install_model_server(monkeypatch, handler)
@@ -278,7 +335,7 @@ def test_parallel_pull_is_rejected_and_failed_pull_releases_the_slot(api, monkey
         async def __aiter__(self):
             entered.set()
             while not release.is_set():
-                await asyncio.sleep(.01)
+                await asyncio.sleep(0.01)
             yield b'{"error":"download failed"}\n'
 
     def handler(request):
@@ -286,7 +343,10 @@ def test_parallel_pull_is_rejected_and_failed_pull_releases_the_slot(api, monkey
         return httpx.Response(200, stream=HeldChunks())
 
     install_model_server(monkeypatch, handler)
-    worker = threading.Thread(target=lambda: first_response.append(api.post("/api/ollama/pull", json={"model": "tev1:0.8b-bf16"})), daemon=True)
+    worker = threading.Thread(
+        target=lambda: first_response.append(api.post("/api/ollama/pull", json={"model": "tev1:0.8b-bf16"})),
+        daemon=True,
+    )
     worker.start()
     try:
         assert entered.wait(2)
@@ -336,6 +396,13 @@ def test_review_uses_selected_model_snapshot_without_changing_default(api, monke
     received_settings = []
 
     class Scorer:
+        def __init__(self, settings):
+            self.settings = settings
+            self.id, self.name, self.model = settings.id, settings.name, settings.model
+
+        async def check_connection(self):
+            return {"status": "ok", "model": self.model}
+
         async def __aenter__(self):
             return self
 
@@ -343,13 +410,24 @@ def test_review_uses_selected_model_snapshot_without_changing_default(api, monke
             pass
 
         async def assess(self, **request):
-            return {"R1": {"type": "score", "score": 7, "confidence": .9}}
+            return {
+                "model": "mock-actual",
+                "answers": {
+                    key: {
+                        "type": "choice",
+                        "choice": "PASS",
+                        "confidence": 1,
+                        "probabilities": {"PASS": 1, "FAIL": 0, "NOT_APPLICABLE": 0, "UNKNOWN": 0},
+                    }
+                    for key in request["questions"]
+                },
+            }
 
     def make_client(settings):
         received_settings.append(settings)
-        return Scorer()
+        return Scorer(settings)
 
-    monkeypatch.setattr(scoring, "make_client", make_client)
+    monkeypatch.setattr(main, "create_provider", make_client)
     selection = {**upload_selection(api), "provider": "ollama", "model": "tev1:0.8b-bf16"}
     response = api.post("/api/reviews", json=selection)
     assert response.status_code == 202
@@ -359,7 +437,7 @@ def test_review_uses_selected_model_snapshot_without_changing_default(api, monke
         review = api.get(f"/api/reviews/{review_id}").json()
         if review["status"] not in {"queued", "running"}:
             break
-        time.sleep(.01)
+        time.sleep(0.01)
     assert review["status"] == "completed"
     assert review["model"] == "tev1:0.8b-bf16"
     assert received_settings and received_settings[0].model == "tev1:0.8b-bf16"
@@ -368,14 +446,18 @@ def test_review_uses_selected_model_snapshot_without_changing_default(api, monke
 
 def test_review_rejects_selected_nondecision_model_before_starting_a_job(api, monkeypatch):
     install_model_server(monkeypatch, installed_model_response)
-    response = api.post("/api/reviews", json={**upload_selection(api), "provider": "ollama", "model": "qwen3:1.7b"})
+    response = api.post(
+        "/api/reviews", json={**upload_selection(api), "provider": "ollama", "model": "qwen3:1.7b"}
+    )
     assert response.status_code == 400
     assert "decision" in response.json()["detail"].lower()
     assert not main.store.reviews
 
 
-def test_ollama_model_override_cannot_change_jev_model(api, monkeypatch):
+def test_jev_model_selection_is_supported_without_changing_server_default(api, monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "test-only-key")
-    response = api.post("/api/reviews", json={**upload_selection(api), "provider": "jev", "model": "kev:4b-q4_K_M"})
-    assert response.status_code == 400
+    default = get_settings("jev").model
+    settings = main.selected_settings("jev", "jev-version-for-review")
+    assert settings.model == "jev-version-for-review"
+    assert get_settings("jev").model == default
     assert not main.store.reviews

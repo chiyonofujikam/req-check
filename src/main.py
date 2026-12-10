@@ -1,15 +1,14 @@
 """Local, single-process review service. All uploaded data expires in memory."""
 
 import asyncio
-from contextlib import asynccontextmanager
-import csv
-from dataclasses import replace
-from datetime import datetime, timezone
-from io import StringIO
 import json
-from pathlib import Path
 import time
-from typing import Literal
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -22,8 +21,16 @@ from pydantic import BaseModel, Field
 from . import reports, scoring
 from .api_calls import CallLog
 from .ollama_models import OllamaModelManager, validate_model_name
+from .providers import ProviderError, create_provider
 from .settings import PROVIDER_NAMES, ProviderConfigurationError, get_settings
-from .workbooks import MAX_UPLOAD_BYTES, WorkbookError, load_rules, read_workbook, select_requirements
+from .workbooks import (
+    MAX_UPLOAD_BYTES,
+    WorkbookError,
+    imported_rules,
+    load_rules,
+    read_workbook,
+    select_requirements,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORTS_DIR = ROOT / "outputs" / "reviews"
@@ -59,12 +66,18 @@ class Store:
         self.reviews = {}
         self.tasks = {}
         self.call_logs = {}
+        self.states = {}
 
     def prune(self):
         cutoff = time.monotonic() - TTL_SECONDS
         self.workbooks = {key: value for key, value in self.workbooks.items() if value[0] >= cutoff}
-        self.reviews = {key: value for key, value in self.reviews.items() if value[0] >= cutoff or value[1]["status"] in {"queued", "running"}}
+        self.reviews = {
+            key: value
+            for key, value in self.reviews.items()
+            if value[0] >= cutoff or value[1]["status"] in {"queued", "running"}
+        }
         self.call_logs = {key: value for key, value in self.call_logs.items() if key in self.reviews}
+        self.states = {key: value for key, value in self.states.items() if key in self.reviews}
 
     def add_workbook(self, workbook):
         self.prune()
@@ -107,8 +120,12 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Reqcheck", version="1.0.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-                   allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
 
 
 @app.middleware("http")
@@ -139,14 +156,28 @@ def config(provider: Literal["jev", "ollama"] | None = None):
             providers.append(get_settings(provider_id).public())
         except ProviderConfigurationError:
             providers.append({"id": provider_id, "name": name, "model": "", "configured": False})
-    return {"provider_id": selected.id, "provider": selected.name, "model": selected.model,
-            "configured": selected.configured, "setup_message": selected.setup_message, "providers": providers,
-            "rules": get_rules(), "sample_available": sample_path() is not None}
+    return {
+        "provider_id": selected.id,
+        "provider": selected.name,
+        "model": selected.model,
+        "configured": selected.configured,
+        "setup_message": selected.setup_message,
+        "providers": providers,
+        "rules": get_rules(),
+        "sample_available": sample_path() is not None,
+        "base_url": selected.base_url if selected.id == "ollama" else None,
+        "policy_defaults": scoring.DEFAULT_POLICY,
+        "uncertainty_defaults": {
+            "min_confidence": 0.6,
+            "min_probability": 0.65,
+            "validation_status": "unvalidated",
+        },
+    }
 
 
 @app.get("/api/ollama/models")
-async def ollama_models():
-    settings = provider_settings("ollama")
+async def ollama_models(base_url: str | None = None):
+    settings = selected_settings("ollama", base_url=base_url)
     async with OllamaModelManager(settings) as manager:
         models = await manager.list_models()
     return {"models": models, "default_model": settings.model}
@@ -154,12 +185,16 @@ async def ollama_models():
 
 class PullModelRequest(BaseModel):
     model: str = Field(min_length=1, max_length=256)
+    base_url: str | None = Field(default=None, max_length=2048)
 
 
 class PullModelResponse(StreamingResponse):
     def __init__(self, content, lock):
-        super().__init__(content, media_type="application/x-ndjson",
-                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        super().__init__(
+            content,
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
         self.pull_lock = lock
 
     async def __call__(self, scope, receive, send):
@@ -176,7 +211,7 @@ class PullModelResponse(StreamingResponse):
 @app.post("/api/ollama/pull")
 async def pull_ollama_model(request: PullModelRequest):
     name = validate_model_name(request.model)
-    settings = provider_settings("ollama")
+    settings = selected_settings("ollama", base_url=request.base_url)
     lock = app.state.ollama_pull_lock
     if lock.locked():
         raise HTTPException(409, "Another Ollama model is being pulled. Wait for it to finish.")
@@ -191,7 +226,7 @@ async def pull_ollama_model(request: PullModelRequest):
 
 
 @app.post("/api/workbooks")
-async def upload_workbook(file: UploadFile = File(...)):
+async def upload_workbook(file: Annotated[UploadFile, File()]):
     try:
         data = await file.read(MAX_UPLOAD_BYTES + 1)
         workbook = await asyncio.to_thread(read_workbook, data, file.filename or "workbook.xlsx")
@@ -224,49 +259,189 @@ class ReviewRequest(BaseModel):
     type_column: str | None = Field(default=None, max_length=4)
     provider: Literal["jev", "ollama"] | None = None
     model: str | None = Field(default=None, min_length=1, max_length=256)
+    base_url: str | None = Field(default=None, max_length=2048)
+    context: dict = Field(default_factory=dict)
+    policy: dict = Field(default_factory=dict)
+    uncertainty: dict = Field(default_factory=dict)
+    compare: bool = False
+    comparison_model: str | None = Field(default=None, max_length=256)
+    requirement_index: int | None = Field(default=None, ge=0)
 
 
-async def run_review(job, requirements, rules, settings):
+def selected_settings(provider=None, model=None, base_url=None):
+    settings = provider_settings(provider)
+    if model:
+        if settings.id == "ollama":
+            model = validate_model_name(model)
+        settings = replace(settings, model=model)
+    if base_url:
+        try:
+            parsed = urlsplit(base_url)
+            _ = parsed.port  # Access validates the port and can raise ValueError.
+        except ValueError as exc:
+            raise HTTPException(400, "Enter a valid Ollama server URL and port.") from exc
+        if (
+            settings.id != "ollama"
+            or parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise HTTPException(
+                400, "Enter an Ollama HTTP(S) server URL without credentials, query or fragment."
+            )
+        settings = replace(settings, base_url=base_url.rstrip("/"))
+    return settings
+
+
+class ConnectionRequest(BaseModel):
+    provider: Literal["jev", "ollama"]
+    model: str | None = Field(default=None, max_length=256)
+    base_url: str | None = Field(default=None, max_length=2048)
+
+
+@app.post("/api/providers/test")
+async def test_provider(request: ConnectionRequest):
+    settings = selected_settings(request.provider, request.model, request.base_url)
+    if not settings.configured:
+        raise HTTPException(503, settings.setup_message)
+    try:
+        async with create_provider(settings) as provider, app.state.provider_slots[settings.id]:
+            return await provider.check_connection()
+    except Exception as exc:
+        raise HTTPException(503, scoring.safe_provider_error(exc, settings.name)) from exc
+
+
+def prepare_review(request, run_id):
+    workbook = store.workbook(request.workbook_id)
+    try:
+        requirements = select_requirements(
+            workbook, request.sheet_name, request.text_column, request.id_column, request.type_column
+        )
+        rules = imported_rules(workbook)
+        source = (
+            "uploaded workbook Rules sheet" if rules else "server misc/rules.xlsx (no Rules sheet supplied)"
+        )
+        rules = rules or get_rules()
+        engine = scoring.EvaluationEngine(
+            requirements,
+            rules,
+            context=request.context,
+            policy=request.policy,
+            uncertainty=request.uncertainty,
+            run_id=run_id,
+            metadata={"rules_source": source, "filename": workbook.filename},
+        )
+    except (WorkbookError, ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if request.requirement_index is not None:
+        if request.requirement_index >= len(requirements):
+            raise HTTPException(400, "The selected requirement does not exist.")
+        targets = [requirements[request.requirement_index]]
+    else:
+        targets = requirements
+    return workbook, requirements, targets, rules, source, engine
+
+
+@app.post("/api/previews")
+async def preview_review(request: ReviewRequest):
+    _, _, targets, rules, source, engine = prepare_review(request, uuid4().hex)
+    if not targets:
+        raise HTTPException(400, "No requirements were selected.")
+    index = 0
+    settings = selected_settings(request.provider, request.model, request.base_url)
+    provider = create_provider(settings)
+    engine.metadata["provider_identity"] = engine.provider_identity(provider)
+    engine.metadata["cache_identity"] = engine.cache_identity(provider)
+    try:
+        requests = engine.preview(targets[index], provider)
+    except scoring.ScoringError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "requirement": targets[index],
+        "requests": requests,
+        "metadata": engine.metadata,
+        "rules": rules,
+        "rules_source": source,
+    }
+
+
+async def run_review(job, requirements, rules, settings, engine=None, retry=False):
+    engine = engine or store.states[job["id"]]["engine"]
     job["status"] = "running"
-    call_log = CallLog(settings.api_key)
+    comparison_settings = store.states.get(job["id"], {}).get("comparison_settings")
+    call_log = CallLog(
+        [settings.api_key, comparison_settings.api_key] if comparison_settings else settings.api_key
+    )
     store.call_logs[job["id"]] = call_log
     queue = asyncio.Queue()
     for index, requirement in enumerate(requirements):
         queue.put_nowait((index, requirement))
-    result_slots = {}
-    fatal_error = None
+    result_slots = dict(enumerate(job["results"]))
+    done_indices = set()
     final_status = "failed"
 
     async def worker(client):
-        nonlocal fatal_error
         while not queue.empty():
             index, requirement = queue.get_nowait()
             try:
-                if fatal_error:
-                    result = {**requirement, "score": None, "status": "failed", "error": fatal_error, "rules": []}
-                else:
-                    async with app.state.provider_slots[settings.id]:
-                        with call_log.bind(requirement):
-                            result = await scoring.score_requirement(client, requirement, rules)
+                async with app.state.provider_slots[settings.id]:
+                    with call_log.bind(requirement):
+                        result = await engine.evaluate(
+                            client, requirement, previous=result_slots.get(index) if retry else None
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 error = scoring.safe_provider_error(exc, settings.name)
-                if scoring.is_fatal_error(exc):
-                    fatal_error = error
-                result = {**requirement, "score": None, "status": "failed", "error": error, "rules": []}
+                result = engine.unresolved(requirement, error)
             result_slots[index] = result
             job["results"] = [result_slots[i] for i in sorted(result_slots)]
-            job["completed"] = len(result_slots)
+            done_indices.add(index)
+            job["completed"] = len(done_indices)
+            job["metadata"] = engine.metadata
+            await save_checkpoint(job)
             queue.task_done()
 
     try:
-        async with scoring.make_client(settings) as client:
-            await asyncio.gather(*(worker(client) for _ in range(min(settings.concurrency, len(requirements)))))
-        failures = sum(r["status"] == "failed" for r in job["results"])
-        final_status = "failed" if failures == len(requirements) else "completed"
-        job["error"] = (job["results"][0]["error"] if failures == len(requirements) else
-                        f"{failures} requirement(s) could not be scored. Their errors are shown below." if failures else None)
+        async with create_provider(settings) as client:
+            # A failed connectivity/capability check leaves model checks unresolved.
+            # The shared evaluator still performs the objective local checks.
+            try:
+                async with app.state.provider_slots[settings.id]:
+                    job["connection"] = await client.check_connection()
+            except Exception as exc:
+                message = scoring.safe_provider_error(exc, settings.name)
+                checked_client = client
+
+                class Unreachable:
+                    id, name, model = settings.id, settings.name, settings.model
+
+                    def __init__(self):
+                        self.settings = settings
+                        self.resolved_model = getattr(checked_client, "resolved_model", None)
+                        self.model_digest = getattr(checked_client, "model_digest", None)
+
+                    async def assess(self, **kwargs):
+                        raise ProviderError(message)
+
+                client = Unreachable()
+            engine.metadata["provider_identity"] = engine.provider_identity(client)
+            engine.metadata["cache_identity"] = engine.cache_identity(client)
+            await asyncio.gather(
+                *(worker(client) for _ in range(min(settings.concurrency, len(requirements))))
+            )
+        final_status = "completed"
+        unresolved = sum(r.get("unresolved_count", 0) for r in job["results"])
+        job["error"] = (
+            f"{unresolved} checks remain unresolved. Review their context or technical errors."
+            if unresolved
+            else None
+        )
+        if job.get("compare"):
+            await run_comparison(job, requirements, rules, retry=retry)
     except asyncio.CancelledError:
         final_status = "cancelled"
         job["error"] = "Review stopped. Completed results are still available."
@@ -277,7 +452,9 @@ async def run_review(job, requirements, rules, settings):
         if job["results"]:
             job["report_saving"] = True
             try:
-                save_task = asyncio.create_task(asyncio.to_thread(reports.save_report, job, REPORTS_DIR, final_status))
+                save_task = asyncio.create_task(
+                    asyncio.to_thread(reports.save_report, job, REPORTS_DIR, final_status)
+                )
                 try:
                     await asyncio.shield(save_task)
                 except asyncio.CancelledError:
@@ -285,50 +462,175 @@ async def run_review(job, requirements, rules, settings):
                     await save_task
                 job["report_ready"] = True
             except Exception:
-                job["export_error"] = "The Excel report could not be saved. Your review scores are still available."
+                job["export_error"] = (
+                    "The Excel report could not be saved. JSON and CSV results are still available."
+                )
             finally:
                 job["report_saving"] = False
         job["status"] = final_status
+        await save_checkpoint(job)
         store.tasks.pop(job["id"], None)
+
+
+async def save_checkpoint(job):
+    """Persist the same shared export contract; it contains no provider credentials."""
+    directory = ROOT / "outputs" / "checkpoints"
+
+    def save(content):
+        directory.mkdir(parents=True, exist_ok=True)
+        destination = directory / f"{job['id']}.json"
+        temporary = directory / f".{job['id']}.tmp"
+        temporary.write_bytes(content)
+        temporary.replace(destination)
+
+    try:
+        state = store.states.get(job["id"], {})
+        lock = state.setdefault("checkpoint_lock", asyncio.Lock())
+        async with lock:
+            await asyncio.to_thread(save, reports.export_json(job))
+    except OSError:
+        job["checkpoint_error"] = (
+            "Checkpoint could not be saved; download the available results before closing the server."
+        )
+
+
+async def run_comparison(job, requirements, rules, retry=False):
+    state = store.states[job["id"]]
+    settings = state["comparison_settings"]
+    engine = state["engine"]
+    previous = job.get("comparison_results", []) if retry else []
+    job["comparison_results"] = previous or [
+        engine.unresolved(req, "COMPARISON_PENDING") for req in requirements
+    ]
+    job["comparison_completed"] = 0
+    async with create_provider(settings) as provider:
+        try:
+            async with app.state.provider_slots[settings.id]:
+                job["comparison_connection"] = await provider.check_connection()
+            engine.metadata["comparison_provider_identity"] = engine.provider_identity(provider)
+            engine.metadata["comparison_cache_identity"] = engine.cache_identity(provider)
+        except Exception as exc:
+            job["comparison_error"] = scoring.safe_provider_error(exc, settings.name)
+            checked_provider = provider
+            message = job["comparison_error"]
+
+            class UnreachableComparison:
+                id, name, model = settings.id, settings.name, settings.model
+
+                def __init__(self):
+                    self.settings = settings
+                    self.resolved_model = getattr(checked_provider, "resolved_model", None)
+                    self.model_digest = getattr(checked_provider, "model_digest", None)
+
+                async def assess(self, **kwargs):
+                    raise ProviderError(message)
+
+            provider = UnreachableComparison()
+        engine.metadata["comparison_provider_identity"] = engine.provider_identity(provider)
+        engine.metadata["comparison_cache_identity"] = engine.cache_identity(provider)
+        for index, req in enumerate(requirements):
+            async with app.state.provider_slots[settings.id]:
+                with store.call_logs[job["id"]].bind(req):
+                    job["comparison_results"][index] = await engine.evaluate(
+                        provider, req, previous=previous[index] if index < len(previous) else None
+                    )
+            job["comparison_completed"] = index + 1
+            await save_checkpoint(job)
+    job["comparison"] = scoring.comparison(job["results"], job["comparison_results"])
 
 
 @app.post("/api/reviews", status_code=202)
 async def create_review(request: ReviewRequest):
-    settings = provider_settings(request.provider)
+    settings = selected_settings(request.provider, request.model, request.base_url)
     if not settings.configured:
         raise HTTPException(503, settings.setup_message)
-    if request.model is not None:
-        if settings.id != "ollama":
-            raise HTTPException(400, "Model selection is available for the Ollama provider.")
+    if settings.id == "ollama":
         async with OllamaModelManager(settings) as manager:
-            model = await manager.validate_model(request.model)
-        settings = replace(settings, model=model)
-    workbook = store.workbook(request.workbook_id)
-    try:
-        requirements = select_requirements(workbook, request.sheet_name, request.text_column, request.id_column, request.type_column)
-    except WorkbookError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    rules = get_rules()
+            installed_model = await manager.validate_model(settings.model)
+        settings = replace(settings, model=installed_model)
+    key = uuid4().hex
+    workbook, _, requirements, rules, source, engine = prepare_review(request, key)
+    identity_provider = create_provider(settings)
+    engine.metadata["provider_identity"] = engine.provider_identity(identity_provider)
+    engine.metadata["cache_identity"] = engine.cache_identity(identity_provider)
+    comparison_settings = None
+    if request.compare:
+        other = "ollama" if settings.id == "jev" else "jev"
+        comparison_settings = selected_settings(other, request.comparison_model)
+        if not comparison_settings.configured:
+            raise HTTPException(503, comparison_settings.setup_message)
+        comparison_provider = create_provider(comparison_settings)
+        engine.metadata["comparison_provider_identity"] = engine.provider_identity(comparison_provider)
+        engine.metadata["comparison_cache_identity"] = engine.cache_identity(comparison_provider)
     store.prune()
     active = sum(value[1]["status"] in {"queued", "running"} for value in store.reviews.values())
     if active >= MAX_ACTIVE_REVIEWS:
         raise HTTPException(429, "Three reviews are already running. Wait for one to finish.")
     while len(store.reviews) >= MAX_REVIEWS:
-        removable = next((key for key, value in store.reviews.items() if value[1]["status"] not in {"queued", "running"}), None)
+        removable = next(
+            (key for key, value in store.reviews.items() if value[1]["status"] not in {"queued", "running"}),
+            None,
+        )
         if removable is None:
             raise HTTPException(429, "Review capacity reached. Try again shortly.")
         del store.reviews[removable]
         store.call_logs.pop(removable, None)
-    key = uuid4().hex
-    job = {"id": key, "status": "queued", "filename": workbook.filename, "total": len(requirements), "completed": 0,
-           "error": None, "results": [], "created_at": datetime.now(timezone.utc).isoformat(),
-           "provider_id": settings.id, "provider": settings.name, "model": settings.model,
-           "rules": rules, "report_ready": False, "report_saving": False,
-           "export_error": None, "report_filename": reports.report_filename(key)}
+        store.states.pop(removable, None)
+    job = {
+        "id": key,
+        "status": "queued",
+        "filename": workbook.filename,
+        "total": len(requirements),
+        "completed": 0,
+        "error": None,
+        "results": [engine.unresolved(req, "NOT_STARTED") for req in requirements],
+        "created_at": datetime.now(UTC).isoformat(),
+        "provider_id": settings.id,
+        "provider": settings.name,
+        "model": settings.model,
+        "metadata": engine.metadata,
+        "rules_source": source,
+        "issues": [
+            *getattr(workbook, "issues", []),
+            *(issue for req in requirements for issue in req.get("issues", [])),
+        ],
+        "compare": request.compare,
+        "comparison_provider": comparison_settings.id if comparison_settings else None,
+        "comparison_model": comparison_settings.model if comparison_settings else None,
+        "rules": rules,
+        "report_ready": False,
+        "report_saving": False,
+        "export_error": None,
+        "report_filename": reports.report_filename(key),
+    }
     store.reviews[key] = (time.monotonic(), job)
-    task = asyncio.create_task(run_review(job, requirements, rules, settings))
+    store.states[key] = {
+        "engine": engine,
+        "requirements": requirements,
+        "settings": settings,
+        "comparison_settings": comparison_settings,
+    }
+    task = asyncio.create_task(run_review(job, requirements, rules, settings, engine))
     store.tasks[key] = task
     return {"id": key}
+
+
+@app.post("/api/reviews/{review_id}/retry", status_code=202)
+async def retry_review(review_id: str):
+    job = store.review(review_id)
+    if job["status"] in {"queued", "running"}:
+        raise HTTPException(409, "Wait for the current run to stop before retrying.")
+    state = store.states.get(review_id)
+    if state is None:
+        raise HTTPException(404, "The retry state expired; start a new review.")
+    active = sum(entry[1]["status"] in {"queued", "running"} for entry in store.reviews.values())
+    if active >= MAX_ACTIVE_REVIEWS:
+        raise HTTPException(429, "Three reviews are already running. Wait for one to finish.")
+    job.update(status="queued", completed=0, error=None)
+    store.tasks[review_id] = asyncio.create_task(
+        run_review(job, state["requirements"], job["rules"], state["settings"], state["engine"], retry=True)
+    )
+    return {"id": review_id}
 
 
 @app.get("/api/reviews/{review_id}")
@@ -365,15 +667,18 @@ async def cancel_review(review_id: str):
         if job["status"] in {"queued", "running"}:
             job["status"] = "cancelled"
             job["error"] = "Review stopped. Completed results are still available."
+            # A task cancelled before its first instruction never enters its
+            # finalizer. Still make the complete UNKNOWN records downloadable.
+            if job["results"] and not job.get("report_ready"):
+                try:
+                    await asyncio.to_thread(reports.save_report, job, REPORTS_DIR, "cancelled")
+                    job["report_ready"] = True
+                except Exception:
+                    job["export_error"] = (
+                        "The Excel report could not be saved. JSON and CSV results are still available."
+                    )
+            await save_checkpoint(job)
     return job
-
-
-def safe_csv(value):
-    value = str(value if value is not None else "")
-    # Prevent Excel from interpreting uploaded text or model output as a formula.
-    if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
-        return "'" + value
-    return value
 
 
 @app.get("/api/reviews/{review_id}/export.xlsx")
@@ -387,19 +692,23 @@ async def download_excel_report(review_id: str):
     return FileResponse(path, media_type=reports.XLSX_MEDIA_TYPE, filename=reports.report_filename(review_id))
 
 
+@app.get("/api/reviews/{review_id}/export.json")
+async def export_review_json(review_id: str):
+    return Response(
+        reports.export_json(store.review(review_id)),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="requirement-review.json"'},
+    )
+
+
 @app.get("/api/reviews/{review_id}/export")
 async def export_review(review_id: str):
     job = store.review(review_id)
-    output = StringIO(newline="")
-    writer = csv.writer(output)
-    rule_ids = [rule["id"] for rule in job["rules"]]
-    writer.writerow([safe_csv(value) for value in ["Requirement ID", "Sheet", "Row", "Requirement", "Quality score (1-10)", "Status", "Error", *rule_ids]])
-    for result in job["results"]:
-        scores = {rule["rule_id"]: rule["score"] for rule in result["rules"]}
-        writer.writerow([safe_csv(value) for value in [result["id"], result["sheet"], result["row"], result["text"],
-                          result["score"], result["status"], result["error"], *[scores.get(rule_id, "") for rule_id in rule_ids]]])
-    return Response(content="\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": 'attachment; filename="requirement-review.csv"'})
+    return Response(
+        content=reports.export_csv(job),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="requirement-review.csv"'},
+    )
 
 
 UI_DIST = ROOT / "ui" / "dist"

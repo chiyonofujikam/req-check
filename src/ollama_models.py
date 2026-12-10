@@ -4,9 +4,8 @@ import asyncio
 import json
 import re
 
-from fastapi import HTTPException
 import httpx
-
+from fastapi import HTTPException
 
 MODEL_NAME = re.compile(
     r"(?:[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?/)*"
@@ -37,7 +36,8 @@ class OllamaModelManager:
     async def __aenter__(self):
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(self.timeout, connect=10),
-            transport=self.transport, trust_env=False,
+            transport=self.transport,
+            trust_env=False,
         )
         return self
 
@@ -50,7 +50,9 @@ class OllamaModelManager:
             return HTTPException(404, "This Ollama model is not installed. Pull it before starting a review.")
         if status in {401, 403}:
             return HTTPException(503, "The Ollama server denied access. Check the configured Ollama server.")
-        return HTTPException(503, "Ollama could not complete the model request. Check the server and model name.")
+        return HTTPException(
+            503, "Ollama could not complete the model request. Check the server and model name."
+        )
 
     async def _request(self, method, path, **kwargs):
         try:
@@ -58,7 +60,9 @@ class OllamaModelManager:
         except httpx.TimeoutException as exc:
             raise HTTPException(503, "Ollama timed out. Check the server and try again.") from exc
         except httpx.RequestError as exc:
-            raise HTTPException(503, "Could not connect to Ollama. Start Ollama and check OLLAMA_BASE_URL.") from exc
+            raise HTTPException(
+                503, "Could not connect to Ollama. Start Ollama and check OLLAMA_BASE_URL."
+            ) from exc
         if not response.is_success:
             raise self._http_error(response.status_code, model=path == "/api/show")
         try:
@@ -73,18 +77,24 @@ class OllamaModelManager:
         body = await self._request("POST", "/api/show", json={"model": name})
         capabilities = body.get("capabilities", [])
         if not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
-            raise HTTPException(503, "Ollama returned invalid model capabilities. Update Ollama and try again.")
+            raise HTTPException(
+                503, "Ollama returned invalid model capabilities. Update Ollama and try again."
+            )
         return body
 
     @staticmethod
     def _local_decision(body):
-        return "decision" in body.get("capabilities", []) and not (body.get("remote_host") or body.get("remote_model"))
+        return "decision" in body.get("capabilities", []) and not (
+            body.get("remote_host") or body.get("remote_model")
+        )
 
     async def validate_model(self, name):
         name = validate_model_name(name)
         body = await self._show(name)
         if not self._local_decision(body):
-            raise HTTPException(400, "Choose an installed local model with Ollama's decision capability, such as Kev or Tev1.")
+            raise HTTPException(
+                400, "Choose an installed local model with Ollama's decision capability, such as Kev or Tev1."
+            )
         return name
 
     async def list_models(self):
@@ -114,8 +124,11 @@ class OllamaModelManager:
             if not self._local_decision(detail):
                 return None
             size = entry.get("size", 0)
-            return {"name": name, "size": size if isinstance(size, int) and size >= 0 else 0,
-                    "capabilities": detail["capabilities"]}
+            return {
+                "name": name,
+                "size": size if isinstance(size, int) and size >= 0 else 0,
+                "capabilities": detail["capabilities"],
+            }
 
         models = await asyncio.gather(*(inspect(entry) for entry in entries))
         unique = {model["name"]: model for model in models if model is not None}
@@ -124,7 +137,9 @@ class OllamaModelManager:
     async def pull_model(self, name):
         name = validate_model_name(name)
         try:
-            async with self.client.stream("POST", self.base_url + "/api/pull", json={"model": name, "stream": True}) as response:
+            async with self.client.stream(
+                "POST", self.base_url + "/api/pull", json={"model": name, "stream": True}
+            ) as response:
                 if not response.is_success:
                     raise self._http_error(response.status_code)
                 async for line in response.aiter_lines():
@@ -133,11 +148,18 @@ class OllamaModelManager:
                     try:
                         event = json.loads(line)
                     except ValueError as exc:
-                        raise HTTPException(502, "Ollama returned invalid download progress. Try pulling the model again.") from exc
+                        raise HTTPException(
+                            502, "Ollama returned invalid download progress. Try pulling the model again."
+                        ) from exc
                     if not isinstance(event, dict) or not isinstance(event.get("status", ""), str):
-                        raise HTTPException(502, "Ollama returned invalid download progress. Try pulling the model again.")
+                        raise HTTPException(
+                            502, "Ollama returned invalid download progress. Try pulling the model again."
+                        )
                     if event.get("error"):
-                        raise HTTPException(502, "Ollama could not pull this model. Check its exact name, available disk space, and the server connection.")
+                        raise HTTPException(
+                            502,
+                            "Ollama could not pull this model. Check its exact name, available disk space, and the server connection.",
+                        )
                     if event.get("status") == "success":
                         canonical = await self.validate_model(name)
                         yield {"status": "success", "model": canonical}
@@ -148,10 +170,16 @@ class OllamaModelManager:
                         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                             progress[field] = value
                     yield progress
-            raise HTTPException(502, "The Ollama download ended before completion. Try pulling the model again.")
+            raise HTTPException(
+                502, "The Ollama download ended before completion. Try pulling the model again."
+            )
         except HTTPException as exc:
             yield {"error": exc.detail}
         except httpx.TimeoutException:
-            yield {"error": "The Ollama download timed out. Check the server connection and retry to resume the download."}
+            yield {
+                "error": "The Ollama download timed out. Check the server connection and retry to resume the download."
+            }
         except httpx.RequestError:
-            yield {"error": "The connection to Ollama was interrupted. Check the server and retry to resume the download."}
+            yield {
+                "error": "The connection to Ollama was interrupted. Check the server and retry to resume the download."
+            }
