@@ -2,14 +2,22 @@
 
 import ast
 import asyncio
+import base64
+import hashlib
 import json
+from dataclasses import asdict
+from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import httpx
 import pytest
+from openpyxl import load_workbook
 
-from src import colab_runtime
-from src.scoring import POLICY_VERSION, EvaluationEngine
+from src import colab_runtime, reports
+from src.providers.ollama import OllamaProvider
+from src.scoring import POLICY_VERSION, EvaluationEngine, canonical
 from src.settings import ProviderSettings
 from src.tests.rule_fixtures import CANONICAL
 
@@ -56,6 +64,105 @@ def test_notebook_cells_compile_and_use_shared_engine():
     assert "CONTEXT_PATH" not in source
     assert "context=context" not in source
     assert "POLICY_VERSION" in source
+    assert 'reports.save_report(job, output_dir, job["status"])' in source
+
+
+def test_notebook_bundles_current_shared_decisions_and_excel_exporter():
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    bundle_cell = next(
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code" and "NOTEBOOK_BUNDLE_BASE64 = " in "".join(cell["source"])
+    )
+    assignments = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in ast.parse(bundle_cell).body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id.startswith("NOTEBOOK_BUNDLE_")
+    }
+    content = base64.b64decode(assignments["NOTEBOOK_BUNDLE_BASE64"], validate=True)
+    assert hashlib.sha256(content).hexdigest() == assignments["NOTEBOOK_BUNDLE_SHA256"]
+    with ZipFile(BytesIO(content)) as archive:
+        manifest = assignments["NOTEBOOK_BUNDLE_MANIFEST"]
+        assert set(archive.namelist()) == set(manifest)
+        for name, expected in manifest.items():
+            source = archive.read(name)
+            assert len(source) == expected["bytes"]
+            assert hashlib.sha256(source).hexdigest() == expected["sha256"]
+        for name in ("src/reports.py", "src/decisions.py", "src/scoring.py", "src/providers/native.py"):
+            bundled_source = archive.read(name).decode("utf-8").replace("\r\n", "\n")
+            assert bundled_source == (NOTEBOOK.parent.parent / name).read_text(encoding="utf-8")
+
+
+def test_notebook_interrupted_review_exports_every_requirement(tmp_path, monkeypatch):
+    notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    orchestration = next(
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code" and "async def run_review(" in "".join(cell["source"])
+    )
+    namespace = {
+        "Path": Path,
+        "json": json,
+        "canonical": canonical,
+        "asdict": asdict,
+        "identity": lambda value: "test-identity",
+        "NOTEBOOK_BUNDLE_SHA256": "test-bundle",
+        "OllamaProvider": OllamaProvider,
+        "EvaluationEngine": EvaluationEngine,
+        "datetime": datetime,
+        "UTC": UTC,
+        "asyncio": asyncio,
+        "reports": reports,
+    }
+    exec(compile(orchestration, "notebook-orchestration", "exec"), namespace)
+
+    class TestProvider:
+        def __init__(self, settings, **kwargs):
+            self.settings = settings
+            self.id, self.model = settings.id, settings.model
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def check_connection(self):
+            return {"ok": True}
+
+    async def interrupted_run(self, provider, **kwargs):
+        raise asyncio.CancelledError
+
+    namespace["NotebookOllamaProvider"] = TestProvider
+    monkeypatch.setattr(EvaluationEngine, "run", interrupted_run)
+    settings = ProviderSettings(
+        id="ollama", name="Ollama", model="test-model", base_url="http://unused:11434", api_key=""
+    )
+    requirements = [
+        {
+            "id": "DUPLICATE",
+            "text": f"The sensor shall display value {row}.",
+            "sheet": "Requirements",
+            "row": row,
+        }
+        for row in (2, 3)
+    ]
+    rules = [{key: CANONICAL["R1"][key] for key in ("id", "description", "weight")}]
+    job = asyncio.run(namespace["run_review"](requirements, rules, settings, tmp_path))
+    assert job["status"] == "interrupted"
+    assert len(job["results"]) == len(requirements)
+    workbook = load_workbook(tmp_path / f"{job['id']}.xlsx")
+    try:
+        matrix = workbook["Requirement matrix"]
+        assert matrix.max_row == 3
+        assert [matrix.cell(row, 1).value for row in (2, 3)] == ["DUPLICATE", "DUPLICATE"]
+        assert [matrix.cell(row, 4).value for row in (2, 3)] == [2, 3]
+        for row in (2, 3):
+            assert matrix.cell(row, 5).value.startswith("Applied weight: Unresolved\nResult: UNKNOWN\n")
+    finally:
+        workbook.close()
 
 
 def test_notebook_preview_executes_with_current_shared_request_format(tmp_path):
@@ -114,7 +221,7 @@ def test_notebook_preview_executes_with_current_shared_request_format(tmp_path):
         }
         assert all(set(question) == {"type", "criteria"} for question in request["questions"].values())
         assert all(
-            set(question["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE", "UNKNOWN"}
+            set(question["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
             for question in request["questions"].values()
         )
     assert "R30" not in {rule_id for request in requests for rule_id in request["questions"]}

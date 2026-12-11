@@ -83,7 +83,6 @@ class NativeProvider:
                     "PASS": "The supplied state.test text contains the exact word READY.",
                     "FAIL": "The supplied state.test text is present and readable but does not contain the exact word READY.",
                     "NOT_APPLICABLE": "The state has no test field to assess.",
-                    "UNKNOWN": "The test field exists but its content cannot be read or assessed reliably.",
                 },
             }
         }

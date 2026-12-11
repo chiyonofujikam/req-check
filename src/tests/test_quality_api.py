@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
 from src import main, reports, scoring
+from src.decisions import MODEL_STATUSES
 from src.providers import ProviderError
 from src.tests.rule_fixtures import CANONICAL
 from src.tests.test_backend import excel_bytes, wait_for_review
@@ -19,7 +20,7 @@ def answer(status="PASS"):
         "type": "choice",
         "choice": status,
         "confidence": 1,
-        "probabilities": {key: int(key == status) for key in scoring.STATUSES},
+        "probabilities": {key: int(key == status) for key in MODEL_STATUSES},
     }
 
 
@@ -77,7 +78,7 @@ def setup(monkeypatch, tmp_path):
                 "FAIL"
                 if mode["value"] == "compare" and self.id == "ollama"
                 else mode["value"]
-                if mode["value"] in scoring.STATUSES
+                if mode["value"] in MODEL_STATUSES
                 else "PASS"
             )
             return {"model": "mock-actual", "answers": {key: answer(choice) for key in questions}}
@@ -118,7 +119,8 @@ def test_preview_uses_imported_rules_and_shared_choice_questions_without_calling
     assert "R1" in questions and "R12" in questions
     assert "R13" not in questions and "R14" not in questions
     assert all(
-        q["type"] == "choice" and set(q["criteria"]) == set(scoring.STATUSES) for q in questions.values()
+        q["type"] == "choice" and set(q["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
+        for q in questions.values()
     )
     assert all(set(q) == {"type", "criteria"} for q in questions.values())
 
@@ -150,6 +152,30 @@ def test_web_uses_shared_evaluator_and_all_exports_retain_statuses_policy_and_ac
     assert xlsx.status_code == 200
     book = load_workbook(BytesIO(xlsx.content))
     assert {"Summary", "Checks", "Rules", "Run"} <= set(book.sheetnames)
+    assert book.sheetnames[0] == "Requirement matrix"
+    matrix = book["Requirement matrix"]
+    headers = [cell.value for cell in matrix[1]]
+    assert headers == [
+        "Requirement ID",
+        "Requirement text",
+        "Source sheet",
+        "Source row",
+        *[rule["id"] for rule in job["rules"]],
+    ]
+    assert matrix.max_row == job["total"] + 1
+    for row, result in enumerate(job["results"], 2):
+        assert [matrix.cell(row, column).value for column in range(1, 5)] == [
+            result["id"],
+            result["text"],
+            result["sheet"],
+            result["row"],
+        ]
+        for record in result["rules"]:
+            cell = matrix.cell(row, headers.index(record["rule_id"]) + 1)
+            assert f"Result: {record['status']}" in cell.value.split("\n")
+            applied = next(line for line in cell.value.split("\n") if line.startswith("Applied weight: "))
+            assert float(applied.removeprefix("Applied weight: ")) == record["applied_penalty"]
+            assert cell.alignment.wrap_text is True
     assert book["Checks"].max_row == 11
     assert all(cell.data_type != "f" for sheet in book for row in sheet for cell in row)
     book.close()
@@ -190,6 +216,13 @@ def test_cancellation_keeps_exact_rule_coverage_and_can_resume_pending_rows(setu
     assert len(cancelled["results"]) == 2
     assert all(len(result["rules"]) == 5 for result in cancelled["results"])
     assert any(result["evaluation_incomplete"] for result in cancelled["results"])
+    assert cancelled["report_ready"] is True
+    book = load_workbook(BytesIO(client.get(f"/api/reviews/{created['id']}/export.xlsx").content))
+    matrix = book["Requirement matrix"]
+    assert matrix.max_row == 3 and matrix.max_column == 9
+    assert [matrix.cell(row, 1).value for row in (2, 3)] == ["REQ-1", "REQ-2"]
+    assert any("Result: UNKNOWN" in str(cell.value) for cell in matrix[3][4:])
+    book.close()
     mode["value"] = "PASS"
     client.post(f"/api/reviews/{created['id']}/retry", json={})
     retried = wait_for_review(client, created["id"])

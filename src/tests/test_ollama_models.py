@@ -14,6 +14,7 @@ from openpyxl import Workbook
 from starlette.requests import ClientDisconnect
 
 from src import main
+from src.decisions import MODEL_STATUSES
 from src.ollama_models import OllamaModelManager
 from src.settings import get_settings
 
@@ -410,6 +411,10 @@ def test_review_uses_selected_model_snapshot_without_changing_default(api, monke
             pass
 
         async def assess(self, **request):
+            assert all(
+                set(question["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
+                for question in request["questions"].values()
+            )
             return {
                 "model": "mock-actual",
                 "answers": {
@@ -417,7 +422,7 @@ def test_review_uses_selected_model_snapshot_without_changing_default(api, monke
                         "type": "choice",
                         "choice": "PASS",
                         "confidence": 1,
-                        "probabilities": {"PASS": 1, "FAIL": 0, "NOT_APPLICABLE": 0, "UNKNOWN": 0},
+                        "probabilities": {status: int(status == "PASS") for status in MODEL_STATUSES},
                     }
                     for key in request["questions"]
                 },

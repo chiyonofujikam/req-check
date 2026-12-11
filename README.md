@@ -2,8 +2,9 @@
 
 Requirement-quality checking with a shared Python evaluation engine, a
 React/FastAPI web application, and an Ollama Google Colab notebook. Every
-imported rule receives a `PASS`, `FAIL`, `NOT_APPLICABLE`, or `UNKNOWN`
-decision. Confirmed penalties are calculated in Python.
+imported rule is assessed using `PASS`, `FAIL` or `NOT_APPLICABLE`. The
+application marks pending checks, errors and decisions needing review as
+`UNKNOWN`. Confirmed penalties are calculated in Python.
 
 Both native decision adapters use `POST /v1/systemone` with `model`, `state`,
 and independent `choice` questions. Jev defaults to `jev-latest`; Ollama
@@ -12,12 +13,13 @@ defaults to `nimble` and requires an installed local model advertising the
 
 Each rule question contains only `type: "choice"` and `criteria`; there is no
 `instructions` field. Each criterion is one short sentence: `PASS` and `FAIL`
-use the rule-specific decision definitions, `NOT_APPLICABLE` means the rule does
-not apply, and `UNKNOWN` means the target provides insufficient evidence. No
+use the rule-specific decision definitions, and `NOT_APPLICABLE` means the rule
+does not apply. These are the only three model answer criteria. No
 additional applicability, exception, reference or assessment guidance is
 appended. Requirement isolation and missing-reference gates are enforced in
 Python. Preview and execution use the same question builder for both providers
-and Colab.
+and Colab. `UNKNOWN` is an internal unresolved status for pending work, missing
+evidence, technical errors and uncertainty review.
 
 ## Install and start the web app
 
@@ -151,6 +153,15 @@ configuration and run identities. Optional comparison uses identical
 requirements/rules/policy with both providers and reports disagreements,
 uncertainty, runtime and penalty differences; neither provider is ground truth.
 
+In both the web app and notebook, the Excel report opens on **Requirement
+matrix**: every requirement is a row and every imported rule is a column, in
+source order. Each intersection joins the applied penalty weight and result
+with actual newlines (`\n`), followed by available model differences, reasons
+and request errors. Unresolved or pending checks show `Unresolved` and `UNKNOWN`
+instead of a zero penalty. Source sheet and row keep duplicate requirement IDs
+distinct. The detailed Summary, Checks, Rules and Run sheets remain available;
+provider comparisons also include a separate Comparison matrix.
+
 ## Context inputs
 
 The API supports backend project references as JSON; the frontend and Colab
@@ -281,7 +292,7 @@ notebook imports the same `src` modules as FastAPI and has no copied evaluator.
 7. Review the penalty-points explanation, select scoring settings/uncertainty
    and inspect outgoing requests for one requirement. State contains only the
    target; rule questions contain only `type` and concise `criteria`. Upload the
-   current `src/` package (request policy 1.5.0 or newer) and restart an
+   current `src/` package (request policy 1.6.0 or newer) and restart an
    existing runtime after replacing previously imported source.
 8. Evaluate with progress/checkpointing. Rerun to resume compatible work and
    retry unresolved technical cases. Interrupt to cancel. Set a persistent Drive

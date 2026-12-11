@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from src import scoring
+from src.decisions import MODEL_STATUSES
 from src.providers.base import ProviderError
 from src.providers.jev import JevProvider
 from src.providers.ollama import OllamaProvider
@@ -33,7 +34,7 @@ def questions(count, description="Is the subject responsible for the action?"):
     return {
         f"R{index}": {
             "type": "choice",
-            "criteria": {status: description if status == "PASS" else status for status in scoring.STATUSES},
+            "criteria": {status: description if status == "PASS" else status for status in MODEL_STATUSES},
         }
         for index in range(count)
     }
@@ -44,7 +45,7 @@ def choice(status="PASS"):
         "type": "choice",
         "choice": status,
         "confidence": 0.9,
-        "probabilities": {value: 1.0 if value == status else 0.0 for value in scoring.STATUSES},
+        "probabilities": {value: 1.0 if value == status else 0.0 for value in MODEL_STATUSES},
     }
 
 
@@ -121,7 +122,7 @@ def test_adapters_send_native_choice_schema_and_preserve_response(monkeypatch, p
         assert payload["state"] == {"requirement": "The screen shall display the time."}
         assert payload["questions"]["R0"]["type"] == "choice"
         assert set(payload["questions"]["R0"]) == {"type", "criteria"}
-        assert set(payload["questions"]["R0"]["criteria"]) == set(scoring.STATUSES)
+        assert set(payload["questions"]["R0"]["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
         assert "weight" not in payload["questions"]["R0"]
         assert b"test-only-secret" not in request.content
         return response_for(request)
@@ -156,7 +157,7 @@ def test_equivalent_adapter_responses_normalize_identically_in_shared_engine(mon
         payload = json.loads(request.content)
         for question in payload["questions"].values():
             assert set(question) == {"type", "criteria"}
-            assert set(question["criteria"]) == set(scoring.STATUSES)
+            assert set(question["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
         return httpx.Response(
             200,
             json={
@@ -214,6 +215,7 @@ def test_ollama_connection_tests_version_capability_digest_and_real_decision():
         payload = json.loads(request.content)
         assert payload["questions"]["smoke"]["type"] == "choice"
         assert set(payload["questions"]["smoke"]) == {"type", "criteria"}
+        assert set(payload["questions"]["smoke"]["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
         assert payload["state"] == {"test": "READY"}
         return response_for(request, model="nimble:latest")
 

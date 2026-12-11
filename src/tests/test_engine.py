@@ -8,6 +8,7 @@ import pytest
 
 from src import reports, scoring
 from src.checks import sentence_count
+from src.decisions import MODEL_STATUSES
 from src.providers import ProviderError
 from src.settings import ProviderSettings
 from src.tests.rule_fixtures import CANONICAL
@@ -26,7 +27,7 @@ def answer(status):
     return {
         "type": "choice",
         "choice": status,
-        "probabilities": {key: float(key == status) for key in scoring.STATUSES},
+        "probabilities": {key: float(key == status) for key in MODEL_STATUSES},
         "confidence": 1.0,
     }
 
@@ -59,7 +60,7 @@ def test_rule_questions_use_one_short_sentence_per_criterion(rule_id):
     question = scoring.build_questions([spec])[rule_id]
     assert set(question) == {"type", "criteria"}
     assert question["type"] == "choice"
-    assert set(question["criteria"]) == set(scoring.STATUSES)
+    assert set(question["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
     for description in question["criteria"].values():
         assert "\n" not in description and "\r" not in description
         assert len(description.split()) <= 50
@@ -67,25 +68,49 @@ def test_rule_questions_use_one_short_sentence_per_criterion(rule_id):
     assert question["criteria"]["PASS"] == spec["pass_criteria"]
     assert question["criteria"]["FAIL"] == spec["fail_criteria"]
     assert question["criteria"]["NOT_APPLICABLE"] == "The rule does not apply to the target requirement."
-    assert (
-        question["criteria"]["UNKNOWN"]
-        == "The target alone provides insufficient evidence for a reliable decision."
-    )
 
 
-@pytest.mark.parametrize(
-    "status,penalty", [("PASS", 0), ("FAIL", 10), ("NOT_APPLICABLE", 0), ("UNKNOWN", None)]
-)
-def test_four_status_penalties(status, penalty):
+@pytest.mark.parametrize("status,penalty", [("PASS", 0), ("FAIL", 10), ("NOT_APPLICABLE", 0)])
+def test_three_model_choices_have_correct_penalties(status, penalty):
     req = requirement()
     chosen = rules("R1")
     chosen[0]["weight"] = 10
     result = asyncio.run(scoring.EvaluationEngine([req], chosen).evaluate(MockProvider(status), req))
     record = result["rules"][0]
     assert record["status"] == status and record["applied_penalty"] == penalty
-    assert result["unresolved_count"] == int(status == "UNKNOWN")
+    assert result["unresolved_count"] == 0
     assert result["confirmed_penalty"] == (penalty or 0)
     assert result["all_applicable_satisfied"] == (status == "PASS")
+
+
+@pytest.mark.parametrize("status", MODEL_STATUSES)
+def test_three_choice_responses_are_valid(status):
+    decision = scoring.normalize_answer(answer(status))
+    assert decision["status"] == status
+    assert decision["reason_code"] == "MODEL_CHOICE"
+    assert decision["technical_error"] is None
+    assert set(decision["probabilities"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
+
+
+@pytest.mark.parametrize("status", ["PASS", "UNKNOWN"])
+def test_four_choice_responses_are_rejected(status):
+    legacy_answer = {
+        **answer(status),
+        "probabilities": {key: float(key == status) for key in (*MODEL_STATUSES, "UNKNOWN")},
+    }
+    decision = scoring.normalize_answer(legacy_answer)
+    assert decision["status"] == "UNKNOWN"
+    assert decision["raw_model_status"] == status
+    assert decision["reason_code"] == "INVALID_PROVIDER_RESPONSE"
+    assert decision["technical_error"]
+
+
+def test_unknown_is_not_an_allowed_model_choice():
+    invalid_answer = {**answer("PASS"), "choice": "UNKNOWN"}
+    decision = scoring.normalize_answer(invalid_answer)
+    assert decision["status"] == "UNKNOWN"
+    assert decision["reason_code"] == "INVALID_PROVIDER_RESPONSE"
+    assert decision["technical_error"]
 
 
 def test_zero_weight_failure_is_failure_despite_zero_confirmed_penalty():
@@ -314,11 +339,12 @@ def test_adding_or_changing_other_requirements_cannot_change_requests_or_rule_re
     )
 
 
-def test_results_from_previous_comparison_policy_cannot_be_reused(monkeypatch):
+@pytest.mark.parametrize("legacy_version", ["1.0.0", "1.5.0"])
+def test_results_from_previous_request_policies_cannot_be_reused(monkeypatch, legacy_version):
     target, provider = requirement(), MockProvider()
     engine = scoring.EvaluationEngine([target], rules("R1"))
     with monkeypatch.context() as legacy:
-        legacy.setattr(scoring, "POLICY_VERSION", "1.0.0")
+        legacy.setattr(scoring, "POLICY_VERSION", legacy_version)
         old_engine = scoring.EvaluationEngine([target], rules("R1"))
         previous = asyncio.run(old_engine.evaluate(provider, target))
     with pytest.raises(scoring.ScoringError, match="different provider, model, input, context or policy"):
@@ -364,7 +390,7 @@ def test_checkpoint_and_retry_keys_include_provider_model_input_context_policy(t
 def test_exports_include_policy_and_keep_null_unresolved_penalties():
     req = requirement("=The sensor shall display temperature.")
     engine = scoring.EvaluationEngine([req], rules("R1"))
-    result = asyncio.run(engine.evaluate(MockProvider("UNKNOWN"), req))
+    result = engine.unresolved(req, "NOT_STARTED")
     job = {"id": engine.run_id, "results": [result], "rules": rules("R1"), "metadata": engine.metadata}
     decoded = json.loads(reports.export_json(job))
     assert decoded["results"][0]["rules"][0]["applied_penalty"] is None
@@ -390,7 +416,12 @@ def test_reference_qualitative_targets_and_related_network_obligations_need_sema
     requirements = select_requirements(workbook, "Requirements", "B", "A")
     lookup = {req["id"]: req for req in requirements}
     target = lookup["M23_PRE_REQ_00200"]
-    provider = MockProvider("UNKNOWN")
+    provider = MockProvider(
+        transform=lambda body: {
+            **body,
+            "answers": {key: {**value, "confidence": 0.2} for key, value in body["answers"].items()},
+        }
+    )
     engine = scoring.EvaluationEngine(requirements, rules("R7", "R34"))
     result = asyncio.run(engine.evaluate(provider, target))
     assert len(provider.calls) == 1
@@ -398,6 +429,7 @@ def test_reference_qualitative_targets_and_related_network_obligations_need_sema
     assert provider.calls[0]["state"]["target"]["text"] == target["text"]
     assert set(provider.calls[0]["state"]) == {"target"}
     assert all(record["applied_penalty"] is None and record["evidence"] == [] for record in result["rules"])
+    assert all(record["reason_code"] == "UNCERTAINTY_REVIEW" for record in result["rules"])
     # Other source obligations are unavailable in isolated assessment.
     duplicate_engine = scoring.EvaluationEngine(requirements, rules("R30"))
     for req_id in ("M23_PRE_REQ_00100", "M23_PRE_REQ_00250"):

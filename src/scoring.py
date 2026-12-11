@@ -16,7 +16,7 @@ from .context import prepare_context
 from .decisions import STATUSES, ScoringError, normalize_answer, uncertainty_config, valid_number
 from .providers import ProviderError
 
-POLICY_VERSION = "1.5.0"
+POLICY_VERSION = "1.6.0"
 DEFAULT_POLICY = {
     "grammar": "source_preserving",
     "grammar_group_weight": 8.0,
@@ -75,7 +75,6 @@ def build_questions(specs):
             "PASS": spec["pass_criteria"],
             "FAIL": spec["fail_criteria"],
             "NOT_APPLICABLE": "The rule does not apply to the target requirement.",
-            "UNKNOWN": "The target alone provides insufficient evidence for a reliable decision.",
         }
         questions[spec["id"]] = {
             "type": "choice",

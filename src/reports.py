@@ -108,6 +108,22 @@ def report_filename(review_id):
     return f"requirement-review-{review_id[:8]}.xlsx"
 
 
+def matrix_cell(record):
+    """Keep the applied penalty and decision together, including unresolved checks."""
+    penalty = record.get("applied_penalty")
+    status = record.get("status", "UNKNOWN")
+    lines = [
+        f"Applied weight: {penalty if penalty is not None else 'Unresolved'}",
+        f"Result: {status}",
+    ]
+    if record.get("raw_model_status") and record["raw_model_status"] != status:
+        lines.append(f"Model result: {record['raw_model_status']}")
+    for key, label in (("reason_code", "Reason"), ("review_reason", "Review"), ("technical_error", "Error")):
+        if record.get(key):
+            lines.append(f"{label}: {record[key]}")
+    return "\n".join(lines)
+
+
 def export_xlsx(job):
     workbook = Workbook()
     workbook.remove(workbook.active)
@@ -115,7 +131,7 @@ def export_xlsx(job):
     workbook.properties.title = "Requirement quality review"
     overflow = []
 
-    def table(name, rows, headers=None):
+    def table(name, rows, headers=None, *, matrix=False):
         rows = list(rows)
         headers = headers or list(dict.fromkeys(key for row in rows for key in row)) or ["No records"]
         sheet = workbook.create_sheet(name)
@@ -146,14 +162,16 @@ def export_xlsx(job):
                 if row_index % 2 == 0:
                     cell.fill = PatternFill("solid", fgColor="F0F5F2")
             sheet.row_dimensions[row_index].height = min(
-                120,
+                409 if matrix else 120,
                 max(
                     15,
                     15
                     * max(
                         (
-                            len(str(row.get(k) or "")) // (78 if "text" in k or "description" in k else 40)
-                            + 1
+                            sum(
+                                len(line) // (78 if "text" in k or "description" in k else 26) + 1
+                                for line in str(row.get(k) or "").split("\n")
+                            )
                             for k in headers
                         ),
                         default=1,
@@ -164,10 +182,18 @@ def export_xlsx(job):
             sheet.column_dimensions[get_column_letter(column)].width = (
                 80
                 if header
-                in {"requirement_text", "text", "description", "value", "pass_criteria", "fail_criteria"}
+                in {
+                    "Requirement text",
+                    "requirement_text",
+                    "text",
+                    "description",
+                    "value",
+                    "pass_criteria",
+                    "fail_criteria",
+                }
                 else 28
             )
-        sheet.freeze_panes = "C2"
+        sheet.freeze_panes = "E2" if matrix else "C2"
         sheet.auto_filter.ref = sheet.dimensions
         sheet.row_dimensions[1].height = 30
         sheet.print_title_rows = "1:1"
@@ -175,6 +201,28 @@ def export_xlsx(job):
         sheet.page_setup.fitToWidth = 1
         return sheet
 
+    rule_ids = [rule["id"] for rule in job.get("rules", [])]
+    matrix_headers = ["Requirement ID", "Requirement text", "Source sheet", "Source row", *rule_ids]
+
+    def requirement_matrix(name, results):
+        rows = []
+        for requirement in results:
+            records = {record["rule_id"]: record for record in requirement.get("rules", [])}
+            rows.append(
+                {
+                    "Requirement ID": requirement.get("id"),
+                    "Requirement text": requirement.get("text"),
+                    "Source sheet": requirement.get("sheet"),
+                    "Source row": requirement.get("row"),
+                    **{
+                        rule_id: matrix_cell(records.get(rule_id, {"reason_code": "NOT_EVALUATED"}))
+                        for rule_id in rule_ids
+                    },
+                }
+            )
+        return table(name, rows, matrix_headers, matrix=True)
+
+    requirement_matrix("Requirement matrix", job.get("results", []))
     summary_fields = (
         "id",
         "text",
@@ -211,6 +259,7 @@ def export_xlsx(job):
     }
     table("Run", ({"setting": key, "value": value} for key, value in metadata.items()))
     if job.get("comparison_results"):
+        requirement_matrix("Comparison matrix", job["comparison_results"])
         table("Comparison checks", check_rows(job, job["comparison_results"]))
         table("Disagreements", job.get("comparison", []))
     if overflow:

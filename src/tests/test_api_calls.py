@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from src import main
 from src.api_calls import HTTP_HOOKS, MAX_BODY, CallLog
+from src.decisions import MODEL_STATUSES
 from src.providers import jev
 from src.providers.base import ProviderError
 from src.providers.ollama import OllamaProvider
@@ -25,7 +26,7 @@ def test_ollama_records_actual_request_and_raw_response_for_each_retry(monkeypat
                 "type": "choice",
                 "choice": "PASS",
                 "confidence": 0.9,
-                "probabilities": {"PASS": 1.0, "FAIL": 0.0, "NOT_APPLICABLE": 0.0, "UNKNOWN": 0.0},
+                "probabilities": {status: float(status == "PASS") for status in MODEL_STATUSES},
             }
         },
         "usage": {"input_tokens": 99},
@@ -50,12 +51,10 @@ def test_ollama_records_actual_request_and_raw_response_for_each_retry(monkeypat
                     {
                         "R1": {
                             "type": "choice",
-                            "instructions": "Is the statement complete?",
                             "criteria": {
                                 "PASS": "Complete",
                                 "FAIL": "Incomplete",
                                 "NOT_APPLICABLE": "No condition",
-                                "UNKNOWN": "Insufficient evidence",
                             },
                         }
                     },
@@ -66,6 +65,7 @@ def test_ollama_records_actual_request_and_raw_response_for_each_retry(monkeypat
     assert log.calls[0]["status_code"] == 503
     assert log.calls[0]["response"] == {"error": "[redacted]"}
     assert log.calls[1]["request"] == sent[1]
+    assert set(sent[1]["questions"]["R1"]["criteria"]) == {"PASS", "FAIL", "NOT_APPLICABLE"}
     assert log.calls[1]["response"] == native
     assert log.calls[1]["row"] == 3
     assert log.calls[1]["duration_ms"] >= 0
@@ -108,12 +108,10 @@ def test_jev_native_http_calls_are_captured_without_authorization(monkeypatch):
                     {
                         "R1": {
                             "type": "choice",
-                            "instructions": "Is this complete?",
                             "criteria": {
                                 "PASS": "Complete",
                                 "FAIL": "Incomplete",
                                 "NOT_APPLICABLE": "Condition absent",
-                                "UNKNOWN": "Insufficient evidence",
                             },
                         }
                     },
@@ -122,6 +120,11 @@ def test_jev_native_http_calls_are_captured_without_authorization(monkeypatch):
     asyncio.run(run())
     assert log.calls and log.calls[0]["status_code"] == 401
     assert log.calls[0]["request"]["state"] == {"requirement": "Test"}
+    assert set(log.calls[0]["request"]["questions"]["R1"]["criteria"]) == {
+        "PASS",
+        "FAIL",
+        "NOT_APPLICABLE",
+    }
     assert "private-key" not in json.dumps(log.calls)
 
 

@@ -2,7 +2,8 @@
 
 import math
 
-STATUSES = ("PASS", "FAIL", "NOT_APPLICABLE", "UNKNOWN")
+MODEL_STATUSES = ("PASS", "FAIL", "NOT_APPLICABLE")
+STATUSES = (*MODEL_STATUSES, "UNKNOWN")
 DEFAULT_UNCERTAINTY = {"min_confidence": 0.6, "min_probability": 0.65, "validation_status": "unvalidated"}
 
 
@@ -47,7 +48,7 @@ def normalize_answer(answer, uncertainty=None):
         probabilities, confidence = answer.get("probabilities"), answer.get("confidence")
         if (
             isinstance(probabilities, dict)
-            and set(probabilities) == set(STATUSES)
+            and set(probabilities) == set(MODEL_STATUSES)
             and all(valid_number(p, 0, 1) for p in probabilities.values())
         ):
             result["probabilities"] = dict(probabilities)
@@ -55,7 +56,7 @@ def normalize_answer(answer, uncertainty=None):
             result["confidence"] = confidence
         valid = (
             answer.get("type") == "choice"
-            and raw in STATUSES
+            and raw in MODEL_STATUSES
             and result["probabilities"] is not None
             and result["confidence"] is not None
             and abs(sum(probabilities.values()) - 1) <= 0.02
@@ -71,9 +72,6 @@ def normalize_answer(answer, uncertainty=None):
                 result.update(
                     status=raw,
                     reason_code="MODEL_CHOICE",
-                    review_reason="Insufficient evidence or context according to the decision model."
-                    if raw == "UNKNOWN"
-                    else None,
                 )
             return result
     result["technical_error"] = "Malformed, missing or inconsistent native choice answer."
